@@ -1,59 +1,251 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta http-equiv="X-UA-Compatible" content="ie=edge">
-    <title>Class Project</title>
-    <link rel="stylesheet" href="styles.css"> <!-- Link to external stylesheet -->
-    <!-- <script defer src="scripts.js"></script> Link to external JavaScript -->
-</head>
-<body>
+	<head>
+		<meta charset="UTF-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+		<meta http-equiv="X-UA-Compatible" content="ie=edge" />
+		<title>Trey DuBose — Graphics &amp; Simulation</title>
+		<link rel="stylesheet" href="./styles.css" />
+		<link rel="icon" href="./assets/icons/TD.png" />
+	</head>
+	<body>
+		<header class="site-header">
+			<div class="container header-inner">
+				<a class="brand" href="./" aria-label="Trey DuBose Home">
+					<img src="./assets/icons/TD.png" alt="TD Logo" />
+					<span>Trey DuBose</span>
+				</a>
+				<nav class="site-nav" aria-label="Primary">
+					<ul>
+						<li><a href="#about">About</a></li>
+						<li><a href="#experience">Experience</a></li>
+						<li><a href="#projects">Projects</a></li>
+						<li><a href="./simulation/">Simulations</a></li>
+						<li><a href="#contact">Contact</a></li>
+					</ul>
+				</nav>
+			</div>
+		</header>
 
-    <!-- Header Section -->
-    <header>
-        <div class="container">
-            <h1>Welcome to My Class Project</h1>
-            <nav>
-                <ul>
-                    <li><a href="#home">Home</a></li>
-                    <li><a href="#about">About</a></li>
-                    <li><a href="#contact">Contact</a></li>
-                </ul>
-            </nav>
-        </div>
-    </header>
+		<main>
+			<section id="about" class="section">
+				<div class="container">
+					<span class="hero-eyebrow"
+						>Computer Graphics &amp; Physics Simulation</span
+					>
+					<h1>Hi, I&rsquo;m Trey DuBose.</h1>
+					<p class="hero-bio">
+						I&rsquo;m a computer graphics researcher and simulation engineer. I
+						earned both my B.S. and M.S. in Computer Science with a
+						concentration in Computer Graphics (and a minor in Music) from
+						Carnegie Mellon University, where I conducted physics-based
+						simulation research advised by
+						<a
+							href="https://www.cs.cmu.edu/~minchenl/"
+							target="_blank"
+							rel="noopener noreferrer"
+							>Minchen Li</a
+						>
+						in the Simulation Intelligence Group (SIG).
+					</p>
+					<p class="hero-bio">
+						My work focuses on real-time rendering, differentiable physics, and
+						interactive fluid and cloth solvers.
+					</p>
+					<p class="skills-line">
+						<strong>Languages:</strong> C++ &middot; Python &middot; CUDA
+						&middot; Vulkan &middot; JavaScript &middot; Java &middot; OCaml
+					</p>
+					<div class="hero-actions">
+						<a class="btn btn-primary" href="./simulation/"
+							>Explore Simulations &rarr;</a
+						>
+						<a class="btn btn-secondary" href="#projects">View Projects</a>
+					</div>
+				</div>
+			</section>
 
-    <!-- Main Content Section -->
-    <main>
-        <section id="home">
-            <div class="container">
-                <h2>Introduction</h2>
-                <p>This is a starter page for your class project website. You can add more sections, details, and style as needed!</p>
-            </div>
-        </section>
+			<section id="experience" class="section">
+				<div class="container">
+					<div class="section-header">
+						<h2>Experience</h2>
+					</div>
+					<div class="experience-list">
+						<article class="experience-item">
+							<div class="experience-header">
+								<h3>Founding Simulation &amp; Rendering Engineer</h3>
+								<span class="experience-date">Sep 2026 &ndash; Nov 2026</span>
+							</div>
+							<p class="experience-org">
+								Stealth Startup &middot; Menlo Park, CA
+							</p>
+							<p>
+								Architected a real-time hybrid rendering pipeline from scratch
+								in Python and Vulkan, coupling deformable 3D Gaussian splats
+								with triangle-mesh rigid bodies for photorealistic RL
+								environments. Implemented acceleration structures for real-time
+								path tracing of lights and shadows alongside PBR material
+								shading and camera noise modeling to minimize the visual
+								sim-to-real gap.
+							</p>
+							<div class="card-tags">
+								<span class="tag">Python</span>
+								<span class="tag">Vulkan</span>
+								<span class="tag">3D Gaussian Splatting</span>
+								<span class="tag">Path Tracing</span>
+							</div>
+						</article>
 
-        <section id="about">
-            <div class="container">
-                <h2>About This Project</h2>
-                <p>Provide details about the project here. What is it about? What are the goals?</p>
-            </div>
-        </section>
+						<article class="experience-item">
+							<div class="experience-header">
+								<h3>
+									Graduate Teaching Assistant &mdash; Real-Time Computer
+									Graphics
+								</h3>
+								<span class="experience-date">Spring 2026</span>
+							</div>
+							<p class="experience-org">
+								Carnegie Mellon University &middot; Prof. James McCann
+							</p>
+							<p>
+								Mentored students in designing and implementing high-performance
+								real-time renderers in C++ using the Vulkan API.
+							</p>
+							<div class="card-tags">
+								<span class="tag">C++</span>
+								<span class="tag">Vulkan</span>
+								<span class="tag">Real-Time Graphics</span>
+							</div>
+						</article>
 
-        <section id="contact">
-            <div class="container">
-                <h2>Contact Information</h2>
-                <p>If you have any questions, feel free to reach out!</p>
-            </div>
-        </section>
-    </main>
+						<article class="experience-item">
+							<div class="experience-header">
+								<h3>Web Development Intern</h3>
+								<span class="experience-date">May 2025 &ndash; Aug 2025</span>
+							</div>
+							<p class="experience-org">Actual Size &middot; Pittsburgh, PA</p>
+							<p>
+								Developed and deployed full-stack web applications using React
+								and Node.js to meet rigorous design and performance specs,
+								ensuring streamlined user navigation and production readiness.
+							</p>
+							<div class="card-tags">
+								<span class="tag">React</span>
+								<span class="tag">Node.js</span>
+								<span class="tag">Full-Stack</span>
+							</div>
+						</article>
+					</div>
+				</div>
+			</section>
 
-    <!-- Footer Section -->
-    <footer>
-        <div class="container">
-            <p>&copy; 2025 Your Name. All rights reserved.</p>
-        </div>
-    </footer>
+			<section id="projects" class="section">
+				<div class="container">
+					<div class="section-header">
+						<h2>Projects &amp; Research</h2>
+					</div>
+					<div class="card-grid">
+						<article class="card">
+							<div>
+								<h3>
+									Progressive Inverse Dynamics for Artist-Directed Cloth
+									Simulation
+								</h3>
+								<p class="card-meta">
+									CMU SIG Lab &middot; Advisor: Minchen Li &middot; Aug 2025
+									&ndash; Aug 2026
+								</p>
+								<p>
+									Built a real-time, artistically directable cloth simulation
+									using differentiable techniques to optimize animation
+									workflows through high-speed iteration. Uses progressive
+									dynamics to produce high-detail cloth behavior while
+									maintaining interactive responsiveness.
+								</p>
+							</div>
+							<div class="card-tags">
+								<span class="tag">Differentiable Physics</span>
+								<span class="tag">Cloth Simulation</span>
+								<span class="tag">Real-Time</span>
+							</div>
+						</article>
 
-</body>
+						<article class="card">
+							<div>
+								<h3>Adaptive SPH-MLS Simulation of Fluids</h3>
+								<p class="card-meta">
+									CMU SIG Lab &middot; Advisor: Minchen Li &middot; Jan 2024
+									&ndash; May 2025
+								</p>
+								<p>
+									Developed an adaptive Smoothed Particle Hydrodynamics and
+									Moving Least Squares (SPH/MLS) framework to balance
+									computational cost and accuracy, systematically studying how
+									adaptive neighborhood sizing affects performance and
+									precision.
+								</p>
+							</div>
+							<div>
+								<div class="card-tags">
+									<span class="tag">SPH / MLS</span>
+									<span class="tag">Fluid Dynamics</span>
+									<span class="tag">C++</span>
+								</div>
+								<div class="card-footer">
+									<a href="./simulation/sph-fluid/"
+										>Try Interactive 3D SPH Demo &rarr;</a
+									>
+								</div>
+							</div>
+						</article>
+					</div>
+				</div>
+			</section>
+
+			<section class="section">
+				<div class="container">
+					<div class="callout-card">
+						<div>
+							<h2>Interactive Simulations</h2>
+							<p>
+								Experiment with real-time physics simulations running directly
+								in your browser via C++, WebAssembly, and Three.js.
+							</p>
+						</div>
+						<a class="btn btn-primary" href="./simulation/"
+							>Open Simulations &rarr;</a
+						>
+					</div>
+				</div>
+			</section>
+
+			<section id="contact" class="section">
+				<div class="container">
+					<h2>Contact</h2>
+					<p>
+						If you&rsquo;d like to chat about graphics, simulation, or
+						collaborations, feel free to reach out.
+					</p>
+					<div class="contact-links">
+						<a class="btn btn-secondary" href="mailto:dubosetrey@gmail.com"
+							>dubosetrey@gmail.com</a
+						>
+						<a
+							class="btn btn-secondary"
+							href="https://github.com/treyDuB"
+							target="_blank"
+							rel="noopener noreferrer"
+							>GitHub</a
+						>
+					</div>
+				</div>
+			</section>
+		</main>
+
+		<footer class="site-footer">
+			<div class="container">
+				<p>&copy; 2026 Trey DuBose. All rights reserved.</p>
+			</div>
+		</footer>
+	</body>
 </html>

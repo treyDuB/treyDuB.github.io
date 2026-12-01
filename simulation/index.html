@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="UTF-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+		<meta http-equiv="X-UA-Compatible" content="ie=edge" />
+		<title>Simulations — Trey DuBose</title>
+		<link rel="stylesheet" href="../styles.css" />
+		<link rel="icon" href="../assets/icons/TD.png" />
+	</head>
+	<body>
+		<header class="site-header">
+			<div class="container header-inner">
+				<a class="brand" href="../" aria-label="Trey DuBose Home">
+					<img src="../assets/icons/TD.png" alt="TD Logo" />
+					<span>Trey DuBose</span>
+				</a>
+				<nav class="site-nav" aria-label="Primary">
+					<ul>
+						<li><a href="../#about">About</a></li>
+						<li><a href="../#projects">Projects</a></li>
+						<li><a href="../#experience">Experience</a></li>
+						<li><a class="active" href="./">Simulations</a></li>
+						<li><a href="../#contact">Contact</a></li>
+					</ul>
+				</nav>
+			</div>
+		</header>
+
+		<main>
+			<section class="section">
+				<div class="container">
+					<span class="hero-eyebrow">Interactive Playground</span>
+					<h1>Simulations</h1>
+					<p class="hero-bio">
+						Real-time physics and graphics simulations I&rsquo;m building for the web using
+						C++, WebAssembly, and Three.js. Pick one below to launch it in full screen.
+					</p>
+				</div>
+			</section>
+
+			<section class="section">
+				<div class="container">
+					<div class="card-grid">
+						<article class="card">
+							<div>
+								<h3>3D SPH Fluid Simulation</h3>
+								<p class="card-meta">Interactive Fluid Solver</p>
+								<p>
+									A real-time 3D Smoothed Particle Hydrodynamics (SPH) fluid simulation
+									compiled from C++ to WebAssembly and rendered with Three.js. Orbit the
+									tank, stir the fluid, and tweak solver parameters live.
+								</p>
+							</div>
+							<div>
+								<div class="card-tags">
+									<span class="tag">C++ / WASM</span>
+									<span class="tag">Three.js</span>
+									<span class="tag">SPH</span>
+								</div>
+								<div class="card-footer">
+									<a class="btn btn-primary" href="./sph-fluid/">Launch Simulation &rarr;</a>
+								</div>
+							</div>
+						</article>
+					</div>
+				</div>
+			</section>
+		</main>
+
+		<footer class="site-footer">
+			<div class="container">
+				<p>&copy; 2026 Trey DuBose. All rights reserved.</p>
+			</div>
+		</footer>
+	</body>
+</html>

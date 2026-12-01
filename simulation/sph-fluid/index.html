@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>3D SPH Fluid Simulation — Trey DuBose</title>
+    <link rel="icon" href="../../assets/icons/TD.png" />
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #0f1117;
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        color: #e2e8f0;
+      }
+      #hud {
+        position: fixed;
+        top: 12px;
+        left: 12px;
+        z-index: 10;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        pointer-events: none;
+      }
+      #hud .hud-nav {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        pointer-events: auto;
+      }
+      #hud a {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        color: #e2e8f0;
+        text-decoration: none;
+        font-size: 13px;
+        font-weight: 500;
+        height: 36px;
+        padding: 0 12px;
+        border-radius: 8px;
+        background: rgba(11, 14, 20, 0.8);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        backdrop-filter: blur(8px);
+        transition: background-color 0.2s ease, border-color 0.2s ease;
+      }
+      #hud a.hud-logo {
+        padding: 0 9px;
+      }
+      #hud a.hud-logo img {
+        width: 20px;
+        height: 20px;
+        display: block;
+        object-fit: contain;
+      }
+      #hud a:hover {
+        background: rgba(22, 27, 38, 0.92);
+        border-color: rgba(0, 184, 92, 0.55);
+      }
+      #hud .hint {
+        font-size: 12px;
+        color: #94a3b8;
+        padding: 4px 10px;
+        border-radius: 6px;
+        background: rgba(11, 14, 20, 0.7);
+        border: 1px solid rgba(255, 255, 255, 0.06);
+      }
+    </style>
+  </head>
+  <body>
+    <div id="hud">
+      <div class="hud-nav">
+        <a class="hud-logo" href="../../" title="Back to Portfolio" aria-label="Back to Portfolio">
+          <img src="../../assets/icons/TD.png" alt="TD Logo" />
+        </a>
+        <a href="../">More Simulations</a>
+      </div>
+      <div class="hint">Orbit: Drag &middot; Zoom: Scroll &middot; Stir Fluid: Shift + Drag</div>
+    </div>
+    <script type="module" src="./main.js"></script>
+  </body>
+</html>

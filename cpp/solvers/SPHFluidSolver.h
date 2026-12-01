@@ -1,0 +1,39 @@
+#ifndef DEDDB2A5_3686_467F_BB4C_B320274A1430
+#define DEDDB2A5_3686_467F_BB4C_B320274A1430
+#pragma once
+#include <vector>
+
+class SPHFluidSolver {
+public:
+    int numParticles;
+    std::vector<float> positions;   // Packed [x0, y0, z0, ...]
+    std::vector<float> velocities;  // Packed [vx0, vy0, vz0, ...]
+    std::vector<float> forces;      // Packed [fx0, fy0, fz0, ...]
+    std::vector<float> densities;
+    std::vector<float> pressures;
+
+    // Sim-defined parameters
+    float h = 0.095f;               // Support radius
+    float restDensity = 1000.0f;    // Water rest density
+    float spacing = 0.05f;          // Initial particle spacing
+    float gasConstant = 10.0f;      // Stiffness (Tait/ideal gas EOS)
+    float viscosity = 0.08f;        // Dynamic viscosity
+    float gravityY = -9.81f;
+    float boundsHalfX = 0.5f;       // Tank half-width [-0.5, 0.5] (1.0 wide)
+    float boundsHalfY = 0.5f;       // Tank half-height [-0.5, 0.5] (1.0 tall)
+    float boundsHalfZ = 0.25f;      // Tank half-depth [-0.25, 0.25] (0.5 deep)
+
+    // Initialization-defined parameters
+    float mass = 0.0f;              // Computed from restDensity * spacing^3
+
+    SPHFluidSolver();
+    int getParticleCount() const { return numParticles; }
+    float getSpacing() const { return spacing; }
+    void resetDamBreak();
+    void step(float dt, int substeps);
+    void applyMouseForce(float ox, float oy, float oz,
+                         float dx, float dy, float dz,
+                         float vx, float vy, float vz);
+};
+
+#endif /* DEDDB2A5_3686_467F_BB4C_B320274A1430 */
