@@ -228,12 +228,27 @@ async function init() {
     renderer.setSize(window.innerWidth, window.innerHeight);
   });
 
-  // Render & Simulation Loop
+  // Render & Simulation Loop with ~1s sliding-window FPS + step timer
+  const fpsBadge = document.getElementById('fps-badge');
+  const frameSamples = [];
+  const FPS_WINDOW_MS = 1000;
+  const HUD_UPDATE_MS = 250;
+  let lastHudUpdate = 0;
+
   function animate() {
     requestAnimationFrame(animate);
 
-    if (!params.paused) {
+    const frameTime = performance.now();
+    if (frameSamples.length > 0 && frameTime - frameSamples[frameSamples.length - 1].time > 1000) {
+      frameSamples.length = 0;
+    }
+
+    let stepMs = 0;
+    const isStepping = !params.paused;
+    if (isStepping) {
+      const t0 = performance.now();
       engine.step(0.016, params.substeps);
+      stepMs = performance.now() - t0;
     }
 
     const positions = engine.getPositionView();
@@ -249,6 +264,33 @@ async function init() {
 
     controls.update();
     renderer.render(scene, camera);
+
+    frameSamples.push({ time: frameTime, stepMs, isStepping });
+    while (frameSamples.length > 2 && frameTime - frameSamples[0].time > FPS_WINDOW_MS) {
+      frameSamples.shift();
+    }
+
+    if (fpsBadge && frameSamples.length >= 2 && frameTime - lastHudUpdate >= HUD_UPDATE_MS) {
+      const spanMs = frameSamples[frameSamples.length - 1].time - frameSamples[0].time;
+      if (spanMs > 0) {
+        const fps = ((frameSamples.length - 1) * 1000) / spanMs;
+        let stepSum = 0;
+        let stepCount = 0;
+        for (let i = 0; i < frameSamples.length; i++) {
+          if (frameSamples[i].isStepping) {
+            stepSum += frameSamples[i].stepMs;
+            stepCount++;
+          }
+        }
+        if (stepCount > 0) {
+          const avgStepMs = stepSum / stepCount;
+          fpsBadge.textContent = `${fps.toFixed(1)} FPS · ${avgStepMs.toFixed(1)} ms step`;
+        } else {
+          fpsBadge.textContent = `${fps.toFixed(1)} FPS · paused`;
+        }
+        lastHudUpdate = frameTime;
+      }
+    }
   }
 
   animate();

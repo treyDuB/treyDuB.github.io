@@ -36,7 +36,7 @@ jobs:
       - name: Compile WebAssembly
         run: |
           mkdir -p src/shared public/shared
-          em++ cpp/wasm_bridge.cpp cpp/solvers/SPHFluidSolver.cpp cpp/solvers/ImplicitSPHSolver.cpp cpp/solvers/AdaptiveMLSSPHSolver.cpp -O3 -msimd128 -lembind -s MODULARIZE=1 -s EXPORT_ES6=1 -s ALLOW_MEMORY_GROWTH=1 -o src/shared/physics.js
+          em++ cpp/wasm_bridge.cpp cpp/solvers/SPHFluidSolver.cpp cpp/solvers/ImplicitSPHSolver.cpp cpp/solvers/AdaptiveMLSSPHSolver.cpp -O3 -msimd128 -fno-math-errno -ffp-contract=fast -flto -lembind -s MODULARIZE=1 -s EXPORT_ES6=1 -s ALLOW_MEMORY_GROWTH=1 -o src/shared/physics.js
           mv src/shared/physics.wasm public/shared/physics.wasm
 
       - name: Build with Vite

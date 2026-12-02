@@ -43,24 +43,57 @@ public:
                          float vx, float vy, float vz);
 
 private:
-    // Reusable scratch buffers for neighbor graph and Newton / PCG solve
+    int nPad = 0;
+
+    struct alignas(16) Edge1 {
+        float dx, dy, dz;
+        int j;
+    };
+    struct alignas(16) Edge2 {
+        float dtx, dty, dtz;
+        int j;
+        float v0, v1, v2, v3;
+        float v4, v5, pad0, pad1;
+    };
+    struct alignas(16) Q4W {
+        float x, y, z, w;
+    };
+
+    // CSR neighbor graph (packed sequential streams + compact indirect particle gather)
     std::vector<int> adjOffsets;
     std::vector<int> adjIds;
-    std::vector<float> adjD;        // 3 floats per directed pair (d_ij)
-    std::vector<float> adjV;        // 6 floats per directed pair (symmetric 3x3 V_ij)
-    std::vector<float> selfD;       // 3 floats per particle (d_ii)
+    std::vector<Edge1> edges1;
+    std::vector<Edge2> edges2;
+    mutable std::vector<Q4W> q4wBuf;
 
-    std::vector<float> xPrev;
-    std::vector<float> xHat;
+    // SoA particle buffers (all sized to nPad)
+    std::vector<float> selfDX, selfDY, selfDZ;
+    std::vector<float> posX, posY, posZ;
+    std::vector<float> xPrevX, xPrevY, xPrevZ;
+    std::vector<float> xHatX, xHatY, xHatZ;
+    std::vector<float> xTrialX, xTrialY, xTrialZ;
+    std::vector<float> gradX, gradY, gradZ;
+    std::vector<float> stepDirX, stepDirY, stepDirZ;
+    std::vector<float> staticDiagHX, staticDiagHY, staticDiagHZ;
+    std::vector<float> wallMassDiagX, wallMassDiagY, wallMassDiagZ;
+    std::vector<float> diagHX, diagHY, diagHZ;
+
+    struct ActiveRepPair {
+        int i, j;
+        float ux, uy, uz;
+    };
+    std::vector<ActiveRepPair> activeRepPairs;
+    std::vector<float> pcgRX, pcgRY, pcgRZ;
+    std::vector<float> pcgZX, pcgZY, pcgZZ;
+    std::vector<float> pcgPX, pcgPY, pcgPZ;
+    std::vector<float> pcgApX, pcgApY, pcgApZ;
     std::vector<float> jCurr;
-    std::vector<float> grad;
-    std::vector<float> stepDir;
-    std::vector<float> diagH;
-    std::vector<float> pcgR;
-    std::vector<float> pcgZ;
-    std::vector<float> pcgP;
-    std::vector<float> pcgAp;
-    std::vector<float> xTrial;
+    std::vector<float> workScalar;
+
+    // Reorder scratch & spatial hash grid buffers
+    std::vector<float> tmpXPrevX, tmpXPrevY, tmpXPrevZ;
+    std::vector<float> tmpXHatX, tmpXHatY, tmpXHatZ;
+    std::vector<float> tmpJPrev;
     std::vector<int> cellCount;
     std::vector<int> particleCell;
     std::vector<int> cellStart;
@@ -68,7 +101,16 @@ private:
     std::vector<int> sortedParticles;
 
     void buildNeighborGraphAndPrecompute(float dt);
-    float evaluateEnergyAndGrad(float dt, bool computeGrad, const std::vector<float>& x, std::vector<float>& outGrad);
-    void multiplyHessian(float dt, const std::vector<float>& q, std::vector<float>& outHq) const;
+    float evaluateEnergyAndGrad(float dt, bool computeGrad,
+                                const std::vector<float>& xX,
+                                const std::vector<float>& xY,
+                                const std::vector<float>& xZ);
+    void multiplyHessian(float dt,
+                         const std::vector<float>& qX,
+                         const std::vector<float>& qY,
+                         const std::vector<float>& qZ,
+                         std::vector<float>& outX,
+                         std::vector<float>& outY,
+                         std::vector<float>& outZ) const;
     int solvePCG(float dt);
 };

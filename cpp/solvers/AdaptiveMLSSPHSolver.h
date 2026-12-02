@@ -55,40 +55,82 @@ private:
         int id;
     };
 
-    // Reusable scratch buffers for neighbor graph, MLS precomputation, and Newton / PCG solve
+    int nPad = 0;
+
+    struct alignas(16) EdgeD {
+        float dx, dy, dz;
+        int j;
+    };
+    struct alignas(16) EdgeDT {
+        float dtx, dty, dtz;
+        int j;
+    };
+    struct alignas(16) Q4 {
+        float x, y, z, pad;
+    };
+    struct alignas(32) WS8 {
+        float w, s0, s1, s2, s3, s4, s5, pad;
+    };
+
+    // CSR neighbor graph (packed sequential streams + cache-aligned indirect gather)
     std::vector<int> adjOffsets;
     std::vector<int> adjIds;
-    std::vector<float> adjD;        // 3 floats per directed pair: grad_x phi_j(x_i) / dt
-    std::vector<float> selfD;       // 3 floats per particle: -sum_j adjD_ij
+    std::vector<EdgeD> edgesD;
+    std::vector<EdgeDT> edgesDT;
+    mutable std::vector<Q4> q4Buf;
+    mutable std::vector<WS8> wsBuf;
+    std::vector<int> candOffsets;
+    std::vector<NeighborCand> candAll;
 
-    std::vector<float> xPrev;
-    std::vector<float> xHat;
+    // SoA particle buffers (all sized to nPad)
+    std::vector<float> selfDX, selfDY, selfDZ;
+    std::vector<float> posX, posY, posZ;
+    std::vector<float> xPrevX, xPrevY, xPrevZ;
+    std::vector<float> xHatX, xHatY, xHatZ;
+    std::vector<float> xTrialX, xTrialY, xTrialZ;
+    std::vector<float> gradX, gradY, gradZ;
+    std::vector<float> stepDirX, stepDirY, stepDirZ;
+    std::vector<float> staticDiagHX, staticDiagHY, staticDiagHZ;
+    std::vector<float> wallMassDiagX, wallMassDiagY, wallMassDiagZ;
+    std::vector<float> diagHX, diagHY, diagHZ;
+
+    struct ActiveRepPair {
+        int i, j;
+        float ux, uy, uz;
+    };
+    std::vector<ActiveRepPair> activeRepPairs;
+    std::vector<float> pcgRX, pcgRY, pcgRZ;
+    std::vector<float> pcgZX, pcgZY, pcgZZ;
+    std::vector<float> pcgPX, pcgPY, pcgPZ;
+    std::vector<float> pcgApX, pcgApY, pcgApZ;
     std::vector<float> jCurr;
-    std::vector<float> grad;
-    std::vector<float> stepDir;
-    std::vector<float> diagH;
-    std::vector<float> pcgR;
-    std::vector<float> pcgZ;
-    std::vector<float> pcgP;
-    std::vector<float> pcgAp;
-    std::vector<float> xTrial;
 
+    // Reorder scratch & spatial hash grid buffers
+    std::vector<float> tmpXPrevX, tmpXPrevY, tmpXPrevZ;
+    std::vector<float> tmpXHatX, tmpXHatY, tmpXHatZ;
+    std::vector<float> tmpJPrev;
     std::vector<int> cellCount;
     std::vector<int> particleCell;
     std::vector<int> cellStart;
     std::vector<int> cellCursor;
     std::vector<int> sortedParticles;
 
-    // Per-particle MLS local scratch buffers
-    std::vector<NeighborCand> candScratch;
-    std::vector<double> localP;
-    std::vector<double> localW;
-    std::vector<double> localDW;
+    // Per-particle MLS local scratch buffers (float32 for 4-wide SIMD)
+    std::vector<float> localP;      // 4 floats per neighbor [p0, p1, p2, p3]
+    std::vector<float> localW;
+    std::vector<float> localDWx, localDWy, localDWz;
 
     void buildNeighborGraphAndPrecompute(float dt);
-    void computeStrainRateTensor(int i, const std::vector<float>& vec, const std::vector<float>* ref, float outD[6]) const;
-    void scatterStrainRateGradient(int i, float scale, const float d[6], std::vector<float>& out) const;
-    float evaluateEnergyAndGrad(float dt, bool computeGrad, const std::vector<float>& x, std::vector<float>& outGrad);
-    void multiplyHessian(float dt, const std::vector<float>& q, std::vector<float>& outHq) const;
+    float evaluateEnergyAndGrad(float dt, bool computeGrad,
+                                const std::vector<float>& xX,
+                                const std::vector<float>& xY,
+                                const std::vector<float>& xZ);
+    void multiplyHessian(float dt,
+                         const std::vector<float>& qX,
+                         const std::vector<float>& qY,
+                         const std::vector<float>& qZ,
+                         std::vector<float>& outX,
+                         std::vector<float>& outY,
+                         std::vector<float>& outZ) const;
     int solvePCG(float dt);
 };

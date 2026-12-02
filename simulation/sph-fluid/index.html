@@ -65,6 +65,21 @@
         background: rgba(22, 27, 38, 0.92);
         border-color: rgba(0, 184, 92, 0.55);
       }
+      #hud .fps-badge {
+        display: inline-flex;
+        align-items: center;
+        height: 36px;
+        padding: 0 12px;
+        border-radius: 8px;
+        font-size: 13px;
+        font-weight: 500;
+        font-variant-numeric: tabular-nums;
+        color: #e2e8f0;
+        background: rgba(11, 14, 20, 0.8);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        backdrop-filter: blur(8px);
+        white-space: nowrap;
+      }
       #hud .hint {
         font-size: 12px;
         color: #94a3b8;
@@ -82,6 +97,7 @@
           <img src="../../assets/icons/TD.png" alt="TD Logo" />
         </a>
         <a href="../">More Simulations</a>
+        <div id="fps-badge" class="fps-badge" aria-live="polite">-- FPS</div>
       </div>
       <div class="hint">Orbit: Drag &middot; Zoom: Scroll &middot; Stir Fluid: Shift + Drag</div>
     </div>

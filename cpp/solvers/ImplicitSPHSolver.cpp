@@ -1,4 +1,5 @@
 #include "ImplicitSPHSolver.h"
+#include "SimdUtils.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -6,8 +7,7 @@
 namespace {
 constexpr float kPi = 3.14159265359f;
 
-// Exact integral of the 3D cubic spline kernel over a half-space at perpendicular distance d in [0, h]
-float wallKernelFraction1D(float d, float h) {
+inline float wallKernelFraction1D(float d, float h) {
     if (d >= h) return 0.0f;
     if (d <= 0.0f) return 0.5f;
     float s = d / h;
@@ -23,9 +23,9 @@ float wallKernelFraction1D(float d, float h) {
     return 1.6f * t5 - (16.0f / 15.0f) * (t5 * t);
 }
 
-float computeAnalyticalWallDensity(float px, float py, float pz,
-                                   float bx, float by, float bz,
-                                   float h, float restDensity) {
+inline float computeAnalyticalWallDensity(float px, float py, float pz,
+                                          float bx, float by, float bz,
+                                          float h, float restDensity) {
     float fx = std::min(1.0f, wallKernelFraction1D(px + bx, h) + wallKernelFraction1D(bx - px, h));
     float fy = std::min(1.0f, wallKernelFraction1D(py + by, h) + wallKernelFraction1D(by - py, h));
     float fz = std::min(1.0f, wallKernelFraction1D(pz + bz, h) + wallKernelFraction1D(bz - pz, h));
@@ -33,8 +33,6 @@ float computeAnalyticalWallDensity(float px, float py, float pz,
     return restDensity * wallFrac;
 }
 
-// Invert a 3x3 matrix in double precision using Gauss-Jordan with partial pivoting.
-// Returns false if the matrix is near-singular (minPivot < pivotTol).
 bool invert3x3(const double in[3][3], double out[3][3], double pivotTol = 1e-3) {
     double a[3][3];
     for (int r = 0; r < 3; ++r) {
@@ -84,6 +82,54 @@ bool invert3x3(const double in[3][3], double out[3][3], double pivotTol = 1e-3) 
 
     return true;
 }
+
+inline float evalWallBarrierAxis(float x, float bound, float wallDHat, float wallKappa,
+                                 float& gradOut, bool computeGrad, bool& outOfBounds) {
+    float e = 0.0f;
+    float dLow = x + bound;
+    if (dLow <= 0.0f) {
+        outOfBounds = true;
+        return 0.0f;
+    }
+    if (dLow < wallDHat) {
+        float u = dLow - wallDHat;
+        float logRatio = std::log(dLow / wallDHat);
+        e += -wallKappa * u * u * logRatio;
+        if (computeGrad) {
+            gradOut += -wallKappa * (2.0f * u * logRatio + (u * u) / dLow);
+        }
+    }
+
+    float dHigh = bound - x;
+    if (dHigh <= 0.0f) {
+        outOfBounds = true;
+        return 0.0f;
+    }
+    if (dHigh < wallDHat) {
+        float u = dHigh - wallDHat;
+        float logRatio = std::log(dHigh / wallDHat);
+        e += -wallKappa * u * u * logRatio;
+        if (computeGrad) {
+            gradOut -= -wallKappa * (2.0f * u * logRatio + (u * u) / dHigh);
+        }
+    }
+    return e;
+}
+
+inline float evalWallDiagAxis(float x, float bound, float wallDHat, float wallKappa) {
+    float d = 0.0f;
+    float dLow = x + bound;
+    if (dLow > 0.0f && dLow < wallDHat) {
+        float u = wallDHat - dLow;
+        d += wallKappa * (-2.0f * std::log(dLow / wallDHat) + (u * (wallDHat + 3.0f * dLow)) / (dLow * dLow));
+    }
+    float dHigh = bound - x;
+    if (dHigh > 0.0f && dHigh < wallDHat) {
+        float u = wallDHat - dHigh;
+        d += wallKappa * (-2.0f * std::log(dHigh / wallDHat) + (u * (wallDHat + 3.0f * dHigh)) / (dHigh * dHigh));
+    }
+    return d;
+}
 } // namespace
 
 ImplicitSPHSolver::ImplicitSPHSolver() {
@@ -92,28 +138,38 @@ ImplicitSPHSolver::ImplicitSPHSolver() {
     int nz = std::max(1, static_cast<int>(std::floor(0.5f / spacing)));
 
     numParticles = nx * ny * nz;
+    nPad = sph_simd::pad4(numParticles);
     restVolume = spacing * spacing * spacing;
     mass = restDensity * restVolume;
 
     positions.assign(numParticles * 3, 0.0f);
     velocities.assign(numParticles * 3, 0.0f);
     densities.assign(numParticles, restDensity);
-    jPrev.assign(numParticles, 1.0f);
+    jPrev.assign(nPad, 1.0f);
 
     adjOffsets.assign(numParticles + 1, 0);
-    selfD.assign(numParticles * 3, 0.0f);
 
-    xPrev.assign(numParticles * 3, 0.0f);
-    xHat.assign(numParticles * 3, 0.0f);
-    jCurr.assign(numParticles, 1.0f);
-    grad.assign(numParticles * 3, 0.0f);
-    stepDir.assign(numParticles * 3, 0.0f);
-    diagH.assign(numParticles * 3, 0.0f);
-    pcgR.assign(numParticles * 3, 0.0f);
-    pcgZ.assign(numParticles * 3, 0.0f);
-    pcgP.assign(numParticles * 3, 0.0f);
-    pcgAp.assign(numParticles * 3, 0.0f);
-    xTrial.assign(numParticles * 3, 0.0f);
+    selfDX.assign(nPad, 0.0f); selfDY.assign(nPad, 0.0f); selfDZ.assign(nPad, 0.0f);
+    posX.assign(nPad, 0.0f); posY.assign(nPad, 0.0f); posZ.assign(nPad, 0.0f);
+    xPrevX.assign(nPad, 0.0f); xPrevY.assign(nPad, 0.0f); xPrevZ.assign(nPad, 0.0f);
+    xHatX.assign(nPad, 0.0f); xHatY.assign(nPad, 0.0f); xHatZ.assign(nPad, 0.0f);
+    xTrialX.assign(nPad, 0.0f); xTrialY.assign(nPad, 0.0f); xTrialZ.assign(nPad, 0.0f);
+    gradX.assign(nPad, 0.0f); gradY.assign(nPad, 0.0f); gradZ.assign(nPad, 0.0f);
+    stepDirX.assign(nPad, 0.0f); stepDirY.assign(nPad, 0.0f); stepDirZ.assign(nPad, 0.0f);
+    staticDiagHX.assign(nPad, 0.0f); staticDiagHY.assign(nPad, 0.0f); staticDiagHZ.assign(nPad, 0.0f);
+    wallMassDiagX.assign(nPad, mass); wallMassDiagY.assign(nPad, mass); wallMassDiagZ.assign(nPad, mass);
+    diagHX.assign(nPad, 0.0f); diagHY.assign(nPad, 0.0f); diagHZ.assign(nPad, 0.0f);
+    pcgRX.assign(nPad, 0.0f); pcgRY.assign(nPad, 0.0f); pcgRZ.assign(nPad, 0.0f);
+    pcgZX.assign(nPad, 0.0f); pcgZY.assign(nPad, 0.0f); pcgZZ.assign(nPad, 0.0f);
+    pcgPX.assign(nPad, 0.0f); pcgPY.assign(nPad, 0.0f); pcgPZ.assign(nPad, 0.0f);
+    pcgApX.assign(nPad, 0.0f); pcgApY.assign(nPad, 0.0f); pcgApZ.assign(nPad, 0.0f);
+    jCurr.assign(nPad, 1.0f);
+    workScalar.assign(nPad, 0.0f);
+    q4wBuf.assign(nPad, Q4W{ 0.0f, 0.0f, 0.0f, 0.0f });
+
+    tmpXPrevX.assign(numParticles, 0.0f); tmpXPrevY.assign(numParticles, 0.0f); tmpXPrevZ.assign(numParticles, 0.0f);
+    tmpXHatX.assign(numParticles, 0.0f); tmpXHatY.assign(numParticles, 0.0f); tmpXHatZ.assign(numParticles, 0.0f);
+    tmpJPrev.assign(numParticles, 1.0f);
 
     resetDamBreak();
 }
@@ -150,10 +206,9 @@ void ImplicitSPHSolver::buildNeighborGraphAndPrecompute(float dt) {
     const float h4 = h2 * h2;
     const float h5 = h4 * h;
     const float sigma3 = 8.0f / (kPi * h3);
-    const float gradCoeffA = 48.0f / (kPi * h5);   // For q <= 0.5: (3q - 2) * x_ij
-    const float gradCoeffB = -48.0f / (kPi * h4);  // For 0.5 < q < 1: (1 - q)^2 / r * x_ij
+    const float gradCoeffA = 48.0f / (kPi * h5);
+    const float gradCoeffB = -48.0f / (kPi * h4);
 
-    // Bounded 3D spatial grid covering the tank
     const float invCell = 1.0f / h;
     const int gx = std::max(1, static_cast<int>(std::ceil(2.0f * boundsHalfX * invCell)));
     const int gy = std::max(1, static_cast<int>(std::ceil(2.0f * boundsHalfY * invCell)));
@@ -174,7 +229,7 @@ void ImplicitSPHSolver::buildNeighborGraphAndPrecompute(float dt) {
 
     for (int i = 0; i < numParticles; ++i) {
         int cx, cy, cz;
-        coordToCell(xPrev[i * 3 + 0], xPrev[i * 3 + 1], xPrev[i * 3 + 2], cx, cy, cz);
+        coordToCell(tmpXPrevX[i], tmpXPrevY[i], tmpXPrevZ[i], cx, cy, cz);
         int cid = (cz * gy + cy) * gx + cx;
         particleCell[i] = cid;
         cellCount[cid]++;
@@ -190,22 +245,38 @@ void ImplicitSPHSolver::buildNeighborGraphAndPrecompute(float dt) {
         sortedParticles[cellCursor[cid]++] = i;
     }
 
-    // Pass 1: Build neighbor adjacency list and compute Spiky density rho_i^n
+    // Spatially reorder particle SoA buffers so particles in the same cell are contiguous
+    for (int i = 0; i < numParticles; ++i) {
+        tmpJPrev[i] = jPrev[i];
+    }
+    for (int newIdx = 0; newIdx < numParticles; ++newIdx) {
+        int oldIdx = sortedParticles[newIdx];
+        float px = tmpXPrevX[oldIdx];
+        float py = tmpXPrevY[oldIdx];
+        float pz = tmpXPrevZ[oldIdx];
+        xPrevX[newIdx] = px; xPrevY[newIdx] = py; xPrevZ[newIdx] = pz;
+        posX[newIdx] = px;   posY[newIdx] = py;   posZ[newIdx] = pz;
+        xHatX[newIdx] = tmpXHatX[oldIdx];
+        xHatY[newIdx] = tmpXHatY[oldIdx];
+        xHatZ[newIdx] = tmpXHatZ[oldIdx];
+        jPrev[newIdx] = tmpJPrev[oldIdx];
+    }
+
+    // Pass 1: Build sorted neighbor CSR list and compute cubic-spline density rho_i^n
     adjOffsets[0] = 0;
     adjIds.clear();
     adjIds.reserve(numParticles * 40);
 
     for (int i = 0; i < numParticles; ++i) {
-        float xi = xPrev[i * 3 + 0];
-        float yi = xPrev[i * 3 + 1];
-        float zi = xPrev[i * 3 + 2];
+        float xi = xPrevX[i];
+        float yi = xPrevY[i];
+        float zi = xPrevZ[i];
 
-        // Self-contribution at q = 0: W_cubic(0) = 8 / (pi * h^3)
         float rho = mass * sigma3;
-
         int cx, cy, cz;
         coordToCell(xi, yi, zi, cx, cy, cz);
 
+        int rowStart = static_cast<int>(adjIds.size());
         for (int dz = -1; dz <= 1; ++dz) {
             int nz = cz + dz;
             if (nz < 0 || nz >= gz) continue;
@@ -219,18 +290,17 @@ void ImplicitSPHSolver::buildNeighborGraphAndPrecompute(float dt) {
                     int cid = (nz * gy + ny) * gx + nx;
                     int begin = cellStart[cid];
                     int end = cellStart[cid + 1];
-                    for (int k = begin; k < end; ++k) {
-                        int j = sortedParticles[k];
+                    for (int j = begin; j < end; ++j) {
                         if (j == i) continue;
 
-                        float rx = xi - xPrev[j * 3 + 0];
-                        float ry = yi - xPrev[j * 3 + 1];
-                        float rz = zi - xPrev[j * 3 + 2];
+                        float rx = xi - xPrevX[j];
+                        float ry = yi - xPrevY[j];
+                        float rz = zi - xPrevZ[j];
                         float r2 = rx * rx + ry * ry + rz * rz;
 
                         if (r2 < h2 && r2 > 1e-12f) {
                             float q = std::sqrt(r2) / h;
-                            float w = 0.0f;
+                            float w;
                             if (q <= 0.5f) {
                                 w = sigma3 * (6.0f * (q * q * q - q * q) + 1.0f);
                             } else {
@@ -245,23 +315,27 @@ void ImplicitSPHSolver::buildNeighborGraphAndPrecompute(float dt) {
             }
         }
 
-        adjOffsets[i + 1] = static_cast<int>(adjIds.size());
-        // Add analytical wall density contribution to eliminate boundary density deficit
+        int realEnd = static_cast<int>(adjIds.size());
+        std::sort(adjIds.begin() + rowStart, adjIds.begin() + realEnd);
+        adjOffsets[i + 1] = realEnd;
+
         rho += computeAnalyticalWallDensity(xi, yi, zi, boundsHalfX, boundsHalfY, boundsHalfZ, h, restDensity);
-        // Clamp density below at restDensity to prevent negative-pressure surface tension & clumping
         densities[i] = std::max(rho, restDensity);
     }
 
-    // Pass 2: Precompute divergence gradient d_ij, d_ii, and symmetric 3x3 viscosity matrix V_ij
-    const int numPairs = static_cast<int>(adjIds.size());
-    adjD.resize(numPairs * 3);
-    adjV.resize(numPairs * 6);
+    // Pass 2: Precompute packed Edge1 (d_ij) and Edge2 (d_ji + V_ij)
+    const int numEdges = static_cast<int>(adjIds.size());
+    edges1.resize(numEdges);
+    edges2.resize(numEdges);
+
     const float epsV = 0.01f * h2;
+    const float invH = 1.0f / h;
 
     for (int i = 0; i < numParticles; ++i) {
-        float xi = xPrev[i * 3 + 0];
-        float yi = xPrev[i * 3 + 1];
-        float zi = xPrev[i * 3 + 2];
+        float xi = xPrevX[i];
+        float yi = xPrevY[i];
+        float zi = xPrevZ[i];
+        float rhoi = densities[i];
 
         float diiX = 0.0f, diiY = 0.0f, diiZ = 0.0f;
         double B[3][3] = {};
@@ -270,15 +344,14 @@ void ImplicitSPHSolver::buildNeighborGraphAndPrecompute(float dt) {
 
         for (int idx = begin; idx < end; ++idx) {
             int j = adjIds[idx];
-            float rx = xi - xPrev[j * 3 + 0];
-            float ry = yi - xPrev[j * 3 + 1];
-            float rz = zi - xPrev[j * 3 + 2];
+            float rx = xi - xPrevX[j];
+            float ry = yi - xPrevY[j];
+            float rz = zi - xPrevZ[j];
             float r2 = rx * rx + ry * ry + rz * rz;
             float r = std::sqrt(r2);
-            float q = r / h;
+            float q = r * invH;
 
-            // grad_i W_cubic = gScale * x_ij (with gScale <= 0)
-            float gScale = 0.0f;
+            float gScale;
             if (q <= 0.5f) {
                 gScale = gradCoeffA * (3.0f * q - 2.0f);
             } else {
@@ -289,21 +362,20 @@ void ImplicitSPHSolver::buildNeighborGraphAndPrecompute(float dt) {
             float gWy = gScale * ry;
             float gWz = gScale * rz;
 
-            // d_ij = (m_j / (dt * rho_j^n)) * grad_i W_ij
             float dScale = mass / (dt * densities[j]);
             float dxVal = dScale * gWx;
             float dyVal = dScale * gWy;
             float dzVal = dScale * gWz;
 
-            adjD[idx * 3 + 0] = dxVal;
-            adjD[idx * 3 + 1] = dyVal;
-            adjD[idx * 3 + 2] = dzVal;
+            edges1[idx].dx = dxVal;
+            edges1[idx].dy = dyVal;
+            edges1[idx].dz = dzVal;
+            edges1[idx].j = j;
 
             diiX -= dxVal;
             diiY -= dyVal;
             diiZ -= dzVal;
 
-            // Accumulate KGC shape tensor B_i = sum_j (x_j - x_i) * (dt * d_ij)^T
             double dtDx = static_cast<double>(dt) * dxVal;
             double dtDy = static_cast<double>(dt) * dyVal;
             double dtDz = static_cast<double>(dt) * dzVal;
@@ -311,35 +383,37 @@ void ImplicitSPHSolver::buildNeighborGraphAndPrecompute(float dt) {
             B[1][0] += (-ry) * dtDx; B[1][1] += (-ry) * dtDy; B[1][2] += (-ry) * dtDz;
             B[2][0] += (-rz) * dtDx; B[2][1] += (-rz) * dtDy; B[2][2] += (-rz) * dtDz;
 
-            // V_ij = 4*(d+2) * (m_i*m_j / (rho_i + rho_j)) * (-grad_i W_ij) * (x_ij)^T / (||x_ij||^2 + 0.01 * h^2)
-            // For d = 3, 4*(d+2) = 20, and -grad_i W_ij = (-gScale) * x_ij (positive scalar * x_ij)
-            float vCoeff = 20.0f * (mass * mass / (densities[i] + densities[j])) * (-gScale) / (r2 + epsV);
-            adjV[idx * 6 + 0] = vCoeff * rx * rx; // xx
-            adjV[idx * 6 + 1] = vCoeff * ry * ry; // yy
-            adjV[idx * 6 + 2] = vCoeff * rz * rz; // zz
-            adjV[idx * 6 + 3] = vCoeff * rx * ry; // xy
-            adjV[idx * 6 + 4] = vCoeff * rx * rz; // xz
-            adjV[idx * 6 + 5] = vCoeff * ry * rz; // yz
+            float vCoeff = 20.0f * (mass * mass / (rhoi + densities[j])) * (-gScale) / (r2 + epsV);
+            Edge2& e2 = edges2[idx];
+            e2.j = j;
+            e2.dtx = 0.0f; e2.dty = 0.0f; e2.dtz = 0.0f;
+            e2.v0 = vCoeff * rx * rx;
+            e2.v1 = vCoeff * ry * ry;
+            e2.v2 = vCoeff * rz * rz;
+            e2.v3 = vCoeff * rx * ry;
+            e2.v4 = vCoeff * rx * rz;
+            e2.v5 = vCoeff * ry * rz;
+            e2.pad0 = 0.0f;
+            e2.pad1 = 0.0f;
         }
 
-        // Apply Kernel Gradient Correction (Bonet & Lok): d_ij <- B_i^{-T} d_ij
         double invB[3][3];
         if ((end - begin) >= 3 && invert3x3(B, invB, 1e-3)) {
             diiX = 0.0f;
             diiY = 0.0f;
             diiZ = 0.0f;
             for (int idx = begin; idx < end; ++idx) {
-                double dxOld = adjD[idx * 3 + 0];
-                double dyOld = adjD[idx * 3 + 1];
-                double dzOld = adjD[idx * 3 + 2];
+                double dxOld = edges1[idx].dx;
+                double dyOld = edges1[idx].dy;
+                double dzOld = edges1[idx].dz;
 
                 float dxNew = static_cast<float>(invB[0][0] * dxOld + invB[1][0] * dyOld + invB[2][0] * dzOld);
                 float dyNew = static_cast<float>(invB[0][1] * dxOld + invB[1][1] * dyOld + invB[2][1] * dzOld);
                 float dzNew = static_cast<float>(invB[0][2] * dxOld + invB[1][2] * dyOld + invB[2][2] * dzOld);
 
-                adjD[idx * 3 + 0] = dxNew;
-                adjD[idx * 3 + 1] = dyNew;
-                adjD[idx * 3 + 2] = dzNew;
+                edges1[idx].dx = dxNew;
+                edges1[idx].dy = dyNew;
+                edges1[idx].dz = dzNew;
 
                 diiX -= dxNew;
                 diiY -= dyNew;
@@ -347,396 +421,496 @@ void ImplicitSPHSolver::buildNeighborGraphAndPrecompute(float dt) {
             }
         }
 
-        selfD[i * 3 + 0] = diiX;
-        selfD[i * 3 + 1] = diiY;
-        selfD[i * 3 + 2] = diiZ;
-    }
-}
-
-float ImplicitSPHSolver::evaluateEnergyAndGrad(float dt, bool computeGrad, const std::vector<float>& x, std::vector<float>& outGrad) {
-    float energy = 0.0f;
-    const float dt2 = dt * dt;
-    const float dt3 = dt2 * dt;
-    const float bounds[3] = { boundsHalfX, boundsHalfY, boundsHalfZ };
-
-    if (computeGrad) {
-        std::fill(outGrad.begin(), outGrad.end(), 0.0f);
+        selfDX[i] = diiX;
+        selfDY[i] = diiY;
+        selfDZ[i] = diiZ;
     }
 
-    // 1. Inertia energy & gradient + Log-barrier wall energy & gradient
+    // Pass 3: Populate transpose gradient edges2[k].dtx/y/z = d_{j, i} via sorted-row binary search
     for (int i = 0; i < numParticles; ++i) {
-        for (int a = 0; a < 3; ++a) {
-            int k = i * 3 + a;
-            float diffHat = x[k] - xHat[k];
-            energy += 0.5f * mass * diffHat * diffHat;
-            if (computeGrad) {
-                outGrad[k] += mass * diffHat;
-            }
+        int begin = adjOffsets[i];
+        int end = adjOffsets[i + 1];
+        for (int idx = begin; idx < end; ++idx) {
+            int j = edges1[idx].j;
+            if (j <= i) continue;
 
-            // Lower wall: d = x - (-B) = x + B
-            float dLow = x[k] + bounds[a];
-            if (dLow <= 0.0f) {
-                return std::numeric_limits<float>::infinity();
-            }
-            if (dLow < wallDHat) {
-                float u = dLow - wallDHat;
-                float logRatio = std::log(dLow / wallDHat);
-                energy += -wallKappa * u * u * logRatio;
-                if (computeGrad) {
-                    outGrad[k] += -wallKappa * (2.0f * u * logRatio + (u * u) / dLow);
-                }
-            }
-
-            // Upper wall: d = B - x
-            float dHigh = bounds[a] - x[k];
-            if (dHigh <= 0.0f) {
-                return std::numeric_limits<float>::infinity();
-            }
-            if (dHigh < wallDHat) {
-                float u = dHigh - wallDHat;
-                float logRatio = std::log(dHigh / wallDHat);
-                energy += -wallKappa * u * u * logRatio;
-                if (computeGrad) {
-                    // ddHigh / dx = -1
-                    outGrad[k] -= -wallKappa * (2.0f * u * logRatio + (u * u) / dHigh);
-                }
+            int jBegin = adjOffsets[j];
+            int jEnd = adjOffsets[j + 1];
+            auto it = std::lower_bound(adjIds.begin() + jBegin, adjIds.begin() + jEnd, i);
+            if (it != adjIds.begin() + jEnd && *it == i) {
+                int revIdx = static_cast<int>(it - adjIds.begin());
+                edges2[idx].dtx = edges1[revIdx].dx;
+                edges2[idx].dty = edges1[revIdx].dy;
+                edges2[idx].dtz = edges1[revIdx].dz;
+                edges2[revIdx].dtx = edges1[idx].dx;
+                edges2[revIdx].dty = edges1[idx].dy;
+                edges2[revIdx].dtz = edges1[idx].dz;
             }
         }
     }
 
-    // 2. Incompressibility potential dt^2 * P_I(x)
-    for (int i = 0; i < numParticles; ++i) {
-        float dxSelf = x[i * 3 + 0] - xPrev[i * 3 + 0];
-        float dySelf = x[i * 3 + 1] - xPrev[i * 3 + 1];
-        float dzSelf = x[i * 3 + 2] - xPrev[i * 3 + 2];
+    // Pass 4: Hoist Newton-invariant diagonal Hessian terms (mass + H_I diag + H_V diag)
+    const float dt2 = dt * dt;
+    const float dt4 = dt2 * dt2;
+    const float kIVolDt4 = kI * restVolume * dt4;
+    const float vScale = viscosity * dt;
 
-        float divV = selfD[i * 3 + 0] * dxSelf
-                   + selfD[i * 3 + 1] * dySelf
-                   + selfD[i * 3 + 2] * dzSelf;
+    for (int i = 0; i < numParticles; ++i) {
+        float ai = kIVolDt4 * jPrev[i] * jPrev[i];
+        float sdx = selfDX[i], sdy = selfDY[i], sdz = selfDZ[i];
+        float dx = mass + ai * sdx * sdx;
+        float dy = mass + ai * sdy * sdy;
+        float dz = mass + ai * sdz * sdz;
 
         int begin = adjOffsets[i];
         int end = adjOffsets[i + 1];
         for (int idx = begin; idx < end; ++idx) {
-            int j = adjIds[idx];
-            float dxN = x[j * 3 + 0] - xPrev[j * 3 + 0];
-            float dyN = x[j * 3 + 1] - xPrev[j * 3 + 1];
-            float dzN = x[j * 3 + 2] - xPrev[j * 3 + 2];
-            divV += adjD[idx * 3 + 0] * dxN
-                  + adjD[idx * 3 + 1] * dyN
-                  + adjD[idx * 3 + 2] * dzN;
+            const Edge2& e2 = edges2[idx];
+            float aj = kIVolDt4 * jPrev[e2.j] * jPrev[e2.j];
+            dx += aj * e2.dtx * e2.dtx;
+            dy += aj * e2.dty * e2.dty;
+            dz += aj * e2.dtz * e2.dtz;
+
+            if (viscosity > 0.0f) {
+                dx += vScale * e2.v0;
+                dy += vScale * e2.v1;
+                dz += vScale * e2.v2;
+            }
         }
 
-        float Ji = jPrev[i] * (1.0f + dt * divV);
+        staticDiagHX[i] = dx;
+        staticDiagHY[i] = dy;
+        staticDiagHZ[i] = dz;
+    }
+}
+
+float ImplicitSPHSolver::evaluateEnergyAndGrad(float dt, bool computeGrad,
+                                               const std::vector<float>& xX,
+                                               const std::vector<float>& xY,
+                                               const std::vector<float>& xZ) {
+    float energy = 0.0f;
+    const float dt2 = dt * dt;
+    const float dt3 = dt2 * dt;
+    const float kIVolDt2 = 0.5f * kI * restVolume * dt2;
+    const float kIVolDt3 = kI * restVolume * dt3;
+    const float vEnergyScale = 0.25f * viscosity * dt;
+    const float vGradScale = viscosity * dt;
+    const float repScale = kRep * spacing * dt2;
+    const float repD2 = repDHat * repDHat;
+
+    // 1. Inertia + Log-barrier wall energy & gradient (early-out on wall violation before CSR work)
+    for (int i = 0; i < numParticles; ++i) {
+        float xi = xX[i], yi = xY[i], zi = xZ[i];
+        float dHx = xi - xHatX[i];
+        float dHy = yi - xHatY[i];
+        float dHz = zi - xHatZ[i];
+
+        energy += 0.5f * mass * (dHx * dHx + dHy * dHy + dHz * dHz);
+
+        float gx = computeGrad ? mass * dHx : 0.0f;
+        float gy = computeGrad ? mass * dHy : 0.0f;
+        float gz = computeGrad ? mass * dHz : 0.0f;
+
+        bool oob = false;
+        energy += evalWallBarrierAxis(xi, boundsHalfX, wallDHat, wallKappa, gx, computeGrad, oob);
+        if (oob) return std::numeric_limits<float>::infinity();
+        energy += evalWallBarrierAxis(yi, boundsHalfY, wallDHat, wallKappa, gy, computeGrad, oob);
+        if (oob) return std::numeric_limits<float>::infinity();
+        energy += evalWallBarrierAxis(zi, boundsHalfZ, wallDHat, wallKappa, gz, computeGrad, oob);
+        if (oob) return std::numeric_limits<float>::infinity();
+
+        if (computeGrad) {
+            gradX[i] = gx;
+            gradY[i] = gy;
+            gradZ[i] = gz;
+        }
+        q4wBuf[i].x = xi - xPrevX[i];
+        q4wBuf[i].y = yi - xPrevY[i];
+        q4wBuf[i].z = zi - xPrevZ[i];
+        q4wBuf[i].w = 0.0f;
+    }
+
+    const Q4W* __restrict__ pDx = q4wBuf.data();
+    const Edge1* __restrict__ pE1 = edges1.data();
+    const Edge2* __restrict__ pE2 = edges2.data();
+
+    // 2. Pass 1: Incompressibility energy (and if !computeGrad, fused viscosity + repulsion energy)
+    for (int i = 0; i < numParticles; ++i) {
+        float xi = xX[i], yi = xY[i], zi = xZ[i];
+        float dxi = pDx[i].x, dyi = pDx[i].y, dzi = pDx[i].z;
+
+        float divV = selfDX[i] * dxi + selfDY[i] * dyi + selfDZ[i] * dzi;
+        float vEnergy = 0.0f;
+        float repEnergy = 0.0f;
+
+        int begin = adjOffsets[i];
+        int end = adjOffsets[i + 1];
+
+        if (!computeGrad) {
+            for (int idx = begin; idx < end; ++idx) {
+                const Edge1& e1 = pE1[idx];
+                const Edge2& e2 = pE2[idx];
+                int j = e1.j;
+                const Q4W& dxj = pDx[j];
+
+                divV += e1.dx * dxj.x + e1.dy * dxj.y + e1.dz * dxj.z;
+
+                if (viscosity > 0.0f) {
+                    float ux = dxi - dxj.x;
+                    float uy = dyi - dxj.y;
+                    float uz = dzi - dxj.z;
+                    float vux = e2.v0 * ux + e2.v3 * uy + e2.v4 * uz;
+                    float vuy = e2.v3 * ux + e2.v1 * uy + e2.v5 * uz;
+                    float vuz = e2.v4 * ux + e2.v5 * uy + e2.v2 * uz;
+                    vEnergy += ux * vux + uy * vuy + uz * vuz;
+                }
+
+                if (kRep > 0.0f) {
+                    float rx = xi - xX[j];
+                    float ry = yi - xY[j];
+                    float rz = zi - xZ[j];
+                    float r2 = rx * rx + ry * ry + rz * rz;
+                    if (r2 < repD2 && r2 > 1e-12f) {
+                        float diff = repDHat - std::sqrt(r2);
+                        repEnergy += diff * diff;
+                    }
+                }
+            }
+            energy += vEnergyScale * vEnergy + 0.25f * repScale * repEnergy;
+        } else {
+#ifdef __wasm_simd128__
+            const v128_t maskXYZ = wasm_i32x4_make(-1, -1, -1, 0);
+            v128_t accDiv = wasm_f32x4_splat(0.0f);
+            for (int idx = begin; idx < end; ++idx) {
+                v128_t e = wasm_v128_and(wasm_v128_load(&pE1[idx]), maskXYZ);
+                v128_t dxj = wasm_v128_load(&pDx[pE1[idx].j]);
+                accDiv = wasm_f32x4_add(accDiv, wasm_f32x4_mul(e, dxj));
+            }
+            divV += sph_simd::hsum_f32x4(accDiv);
+#else
+            for (int idx = begin; idx < end; ++idx) {
+                const Edge1& e1 = pE1[idx];
+                const Q4W& dxj = pDx[e1.j];
+                divV += e1.dx * dxj.x + e1.dy * dxj.y + e1.dz * dxj.z;
+            }
+#endif
+        }
+
+        float jPrevI = jPrev[i];
+        float Ji = jPrevI * (1.0f + dt * divV);
         jCurr[i] = Ji;
 
         float err = Ji - 1.0f;
-        energy += 0.5f * kI * restVolume * dt2 * err * err;
+        energy += kIVolDt2 * err * err;
 
         if (computeGrad) {
-            float s = kI * restVolume * dt3 * err * jPrev[i];
-            outGrad[i * 3 + 0] += s * selfD[i * 3 + 0];
-            outGrad[i * 3 + 1] += s * selfD[i * 3 + 1];
-            outGrad[i * 3 + 2] += s * selfD[i * 3 + 2];
-
-            for (int idx = begin; idx < end; ++idx) {
-                int j = adjIds[idx];
-                outGrad[j * 3 + 0] += s * adjD[idx * 3 + 0];
-                outGrad[j * 3 + 1] += s * adjD[idx * 3 + 1];
-                outGrad[j * 3 + 2] += s * adjD[idx * 3 + 2];
-            }
+            q4wBuf[i].w = kIVolDt3 * err * jPrevI;
         }
     }
 
-    // 3. Implicit viscosity potential dt^2 * P_V(x) = 0.25 * nu * dt * sum_{i,j} (dx_i - dx_j)^T V_ij (dx_i - dx_j)
-    if (viscosity > 0.0f) {
-        const float vEnergyScale = 0.25f * viscosity * dt;
-        const float vGradScale = viscosity * dt;
-
-        for (int i = 0; i < numParticles; ++i) {
-            float dxi = x[i * 3 + 0] - xPrev[i * 3 + 0];
-            float dyi = x[i * 3 + 1] - xPrev[i * 3 + 1];
-            float dzi = x[i * 3 + 2] - xPrev[i * 3 + 2];
-
-            int begin = adjOffsets[i];
-            int end = adjOffsets[i + 1];
-            for (int idx = begin; idx < end; ++idx) {
-                int j = adjIds[idx];
-                float ux = dxi - (x[j * 3 + 0] - xPrev[j * 3 + 0]);
-                float uy = dyi - (x[j * 3 + 1] - xPrev[j * 3 + 1]);
-                float uz = dzi - (x[j * 3 + 2] - xPrev[j * 3 + 2]);
-
-                const float* V = &adjV[idx * 6];
-                float vux = V[0] * ux + V[3] * uy + V[4] * uz;
-                float vuy = V[3] * ux + V[1] * uy + V[5] * uz;
-                float vuz = V[4] * ux + V[5] * uy + V[2] * uz;
-
-                energy += vEnergyScale * (ux * vux + uy * vuy + uz * vuz);
-                if (computeGrad) {
-                    outGrad[i * 3 + 0] += vGradScale * vux;
-                    outGrad[i * 3 + 1] += vGradScale * vuy;
-                    outGrad[i * 3 + 2] += vGradScale * vuz;
-                }
-            }
-        }
+    if (!computeGrad) {
+        return energy;
     }
 
-    // 4. Short-range quadratic pairwise repulsion dt^2 * P_rep(x) for r_ij < repDHat
-    if (kRep > 0.0f) {
-        const float repScale = kRep * spacing * dt2;
-        const float repD2 = repDHat * repDHat;
+    // 3. Pass 2 (gather-only): Incompressibility grad + Viscosity energy/grad + Repulsion energy/grad
+    for (int i = 0; i < numParticles; ++i) {
+        float xi = xX[i], yi = xY[i], zi = xZ[i];
+        float dxi = pDx[i].x, dyi = pDx[i].y, dzi = pDx[i].z;
 
-        for (int i = 0; i < numParticles; ++i) {
-            int begin = adjOffsets[i];
-            int end = adjOffsets[i + 1];
-            for (int idx = begin; idx < end; ++idx) {
-                int j = adjIds[idx];
-                if (j <= i) continue;
+        float si = pDx[i].w;
+        float gx = gradX[i] + si * selfDX[i];
+        float gy = gradY[i] + si * selfDY[i];
+        float gz = gradZ[i] + si * selfDZ[i];
 
-                float rx = x[i * 3 + 0] - x[j * 3 + 0];
-                float ry = x[i * 3 + 1] - x[j * 3 + 1];
-                float rz = x[i * 3 + 2] - x[j * 3 + 2];
+        float vEnergy = 0.0f;
+        float repEnergy = 0.0f;
+
+        int begin = adjOffsets[i];
+        int end = adjOffsets[i + 1];
+        for (int idx = begin; idx < end; ++idx) {
+            const Edge2& e2 = pE2[idx];
+            int j = e2.j;
+            const Q4W& dj = pDx[j];
+            gx += dj.w * e2.dtx;
+            gy += dj.w * e2.dty;
+            gz += dj.w * e2.dtz;
+
+            if (viscosity > 0.0f) {
+                float ux = dxi - dj.x;
+                float uy = dyi - dj.y;
+                float uz = dzi - dj.z;
+                float vux = e2.v0 * ux + e2.v3 * uy + e2.v4 * uz;
+                float vuy = e2.v3 * ux + e2.v1 * uy + e2.v5 * uz;
+                float vuz = e2.v4 * ux + e2.v5 * uy + e2.v2 * uz;
+                vEnergy += ux * vux + uy * vuy + uz * vuz;
+                gx += vGradScale * vux;
+                gy += vGradScale * vuy;
+                gz += vGradScale * vuz;
+            }
+
+            if (kRep > 0.0f) {
+                float rx = xi - xX[j];
+                float ry = yi - xY[j];
+                float rz = zi - xZ[j];
                 float r2 = rx * rx + ry * ry + rz * rz;
-                if (r2 >= repD2 || r2 <= 1e-12f) continue;
-
-                float r = std::sqrt(r2);
-                float diff = repDHat - r;
-                energy += 0.5f * repScale * diff * diff;
-
-                if (computeGrad) {
+                if (r2 < repD2 && r2 > 1e-12f) {
+                    float r = std::sqrt(r2);
+                    float diff = repDHat - r;
+                    repEnergy += diff * diff;
                     float gCoeff = -repScale * diff / r;
-                    float gx = gCoeff * rx;
-                    float gy = gCoeff * ry;
-                    float gz = gCoeff * rz;
-
-                    outGrad[i * 3 + 0] += gx;
-                    outGrad[i * 3 + 1] += gy;
-                    outGrad[i * 3 + 2] += gz;
-                    outGrad[j * 3 + 0] -= gx;
-                    outGrad[j * 3 + 1] -= gy;
-                    outGrad[j * 3 + 2] -= gz;
+                    gx += gCoeff * rx;
+                    gy += gCoeff * ry;
+                    gz += gCoeff * rz;
                 }
             }
         }
+
+        energy += vEnergyScale * vEnergy + 0.25f * repScale * repEnergy;
+        gradX[i] = gx;
+        gradY[i] = gy;
+        gradZ[i] = gz;
     }
 
     return energy;
 }
 
-void ImplicitSPHSolver::multiplyHessian(float dt, const std::vector<float>& q, std::vector<float>& outHq) const {
+void ImplicitSPHSolver::multiplyHessian(float dt,
+                                        const std::vector<float>& qX,
+                                        const std::vector<float>& qY,
+                                        const std::vector<float>& qZ,
+                                        std::vector<float>& outX,
+                                        std::vector<float>& outY,
+                                        std::vector<float>& outZ) const {
     const float dt2 = dt * dt;
     const float dt4 = dt2 * dt2;
-    const float bounds[3] = { boundsHalfX, boundsHalfY, boundsHalfZ };
+    const float kIVolDt4 = kI * restVolume * dt4;
+    const float vScale = viscosity * dt;
 
-    // 1. Inertia M*q + Wall log-barrier diagonal H_wall*q
+    const int* __restrict__ pOffsets = adjOffsets.data();
+    const Edge1* __restrict__ pE1 = edges1.data();
+    const Edge2* __restrict__ pE2 = edges2.data();
+    const float* __restrict__ pSelfDx = selfDX.data();
+    const float* __restrict__ pSelfDy = selfDY.data();
+    const float* __restrict__ pSelfDz = selfDZ.data();
+    const float* __restrict__ pJPrev = jPrev.data();
+    const float* __restrict__ pWMX = wallMassDiagX.data();
+    const float* __restrict__ pWMY = wallMassDiagY.data();
+    const float* __restrict__ pWMZ = wallMassDiagZ.data();
+    const float* __restrict__ pQX = qX.data();
+    const float* __restrict__ pQY = qY.data();
+    const float* __restrict__ pQZ = qZ.data();
+    float* __restrict__ pOutX = outX.data();
+    float* __restrict__ pOutY = outY.data();
+    float* __restrict__ pOutZ = outZ.data();
+    Q4W* __restrict__ pQ4W = q4wBuf.data();
+
+    // Pack qX/Y/Z into compact 16-byte Q4W for 1-cache-line indirect neighbor loads
     for (int i = 0; i < numParticles; ++i) {
-        for (int a = 0; a < 3; ++a) {
-            int k = i * 3 + a;
-            float hDiag = mass;
-
-            float dLow = positions[k] + bounds[a];
-            if (dLow > 0.0f && dLow < wallDHat) {
-                float u = wallDHat - dLow;
-                hDiag += wallKappa * (-2.0f * std::log(dLow / wallDHat) + (u * (wallDHat + 3.0f * dLow)) / (dLow * dLow));
-            }
-
-            float dHigh = bounds[a] - positions[k];
-            if (dHigh > 0.0f && dHigh < wallDHat) {
-                float u = wallDHat - dHigh;
-                hDiag += wallKappa * (-2.0f * std::log(dHigh / wallDHat) + (u * (wallDHat + 3.0f * dHigh)) / (dHigh * dHigh));
-            }
-
-            outHq[k] = hDiag * q[k];
-        }
+        pQ4W[i].x = pQX[i];
+        pQ4W[i].y = pQY[i];
+        pQ4W[i].z = pQZ[i];
+        pQ4W[i].w = 0.0f;
     }
 
-    // 2. Incompressibility Hessian dt^2 * H_I * q
+    // Pass 1: Gather D*q -> q4wBuf[i].w = kI * V0 * J_prev^2 * dt^4 * (D*q)_i
+#ifdef __wasm_simd128__
+    const v128_t maskXYZ = wasm_i32x4_make(-1, -1, -1, 0);
+#endif
     for (int i = 0; i < numParticles; ++i) {
-        float c = selfD[i * 3 + 0] * q[i * 3 + 0]
-                + selfD[i * 3 + 1] * q[i * 3 + 1]
-                + selfD[i * 3 + 2] * q[i * 3 + 2];
-
-        int begin = adjOffsets[i];
-        int end = adjOffsets[i + 1];
+        const Q4W& qi = pQ4W[i];
+        float c = pSelfDx[i] * qi.x + pSelfDy[i] * qi.y + pSelfDz[i] * qi.z;
+        int begin = pOffsets[i];
+        int end = pOffsets[i + 1];
+#ifdef __wasm_simd128__
+        v128_t accC = wasm_f32x4_splat(0.0f);
         for (int idx = begin; idx < end; ++idx) {
-            int j = adjIds[idx];
-            c += adjD[idx * 3 + 0] * q[j * 3 + 0]
-               + adjD[idx * 3 + 1] * q[j * 3 + 1]
-               + adjD[idx * 3 + 2] * q[j * 3 + 2];
+            v128_t e = wasm_v128_and(wasm_v128_load(&pE1[idx]), maskXYZ);
+            v128_t qj = wasm_v128_load(&pQ4W[pE1[idx].j]);
+            accC = wasm_f32x4_add(accC, wasm_f32x4_mul(e, qj));
         }
-
-        float w = kI * restVolume * jPrev[i] * jPrev[i] * dt4 * c;
-        outHq[i * 3 + 0] += w * selfD[i * 3 + 0];
-        outHq[i * 3 + 1] += w * selfD[i * 3 + 1];
-        outHq[i * 3 + 2] += w * selfD[i * 3 + 2];
-
+        c += sph_simd::hsum_f32x4(accC);
+#else
         for (int idx = begin; idx < end; ++idx) {
-            int j = adjIds[idx];
-            outHq[j * 3 + 0] += w * adjD[idx * 3 + 0];
-            outHq[j * 3 + 1] += w * adjD[idx * 3 + 1];
-            outHq[j * 3 + 2] += w * adjD[idx * 3 + 2];
+            const Edge1& e1 = pE1[idx];
+            const Q4W& qj = pQ4W[e1.j];
+            c += e1.dx * qj.x + e1.dy * qj.y + e1.dz * qj.z;
         }
+#endif
+        float jp = pJPrev[i];
+        pQ4W[i].w = kIVolDt4 * jp * jp * c;
     }
 
-    // 3. Viscosity Hessian dt^2 * H_V * q
-    if (viscosity > 0.0f) {
-        const float vScale = viscosity * dt;
-        for (int i = 0; i < numParticles; ++i) {
-            float qxi = q[i * 3 + 0];
-            float qyi = q[i * 3 + 1];
-            float qzi = q[i * 3 + 2];
+    // Pass 2: Gather-only Inertia + Wall + H_I + H_V (only 2 memory streams: Edge2 + Q4W[j])
+    const bool hasVisc = (viscosity > 0.0f);
+    for (int i = 0; i < numParticles; ++i) {
+        const Q4W& qi = pQ4W[i];
+        float hx = pWMX[i] * qi.x + qi.w * pSelfDx[i];
+        float hy = pWMY[i] * qi.y + qi.w * pSelfDy[i];
+        float hz = pWMZ[i] * qi.z + qi.w * pSelfDz[i];
 
-            int begin = adjOffsets[i];
-            int end = adjOffsets[i + 1];
+        int begin = pOffsets[i];
+        int end = pOffsets[i + 1];
+#ifdef __wasm_simd128__
+        const v128_t vQi = wasm_v128_load(&qi);
+        v128_t accH = wasm_f32x4_splat(0.0f);
+        if (hasVisc) {
+            v128_t accV = wasm_f32x4_splat(0.0f);
             for (int idx = begin; idx < end; ++idx) {
-                int j = adjIds[idx];
-                float ux = qxi - q[j * 3 + 0];
-                float uy = qyi - q[j * 3 + 1];
-                float uz = qzi - q[j * 3 + 2];
+                const Edge2& e2 = pE2[idx];
+                v128_t dT = wasm_v128_and(wasm_v128_load(&e2.dtx), maskXYZ);
+                v128_t qj = wasm_v128_load(&pQ4W[e2.j]);
+                v128_t wj = wasm_i32x4_shuffle(qj, qj, 3, 3, 3, 3);
+                accH = wasm_f32x4_add(accH, wasm_f32x4_mul(wj, dT));
 
-                const float* V = &adjV[idx * 6];
-                outHq[i * 3 + 0] += vScale * (V[0] * ux + V[3] * uy + V[4] * uz);
-                outHq[i * 3 + 1] += vScale * (V[3] * ux + V[1] * uy + V[5] * uz);
-                outHq[i * 3 + 2] += vScale * (V[4] * ux + V[5] * uy + V[2] * uz);
+                v128_t u = wasm_f32x4_sub(vQi, qj);
+                v128_t va = wasm_v128_load(&e2.v0);
+                v128_t vb = wasm_v128_load(&e2.v4);
+
+                v128_t off1 = wasm_i32x4_shuffle(va, vb, 3, 3, 4, 6);
+                v128_t u1 = wasm_i32x4_shuffle(u, u, 1, 0, 0, 3);
+                v128_t off2 = wasm_i32x4_shuffle(vb, vb, 0, 1, 1, 2);
+                v128_t u2 = wasm_i32x4_shuffle(u, u, 2, 2, 1, 3);
+
+                v128_t term = wasm_f32x4_add(wasm_f32x4_mul(va, u),
+                              wasm_f32x4_add(wasm_f32x4_mul(off1, u1),
+                                             wasm_f32x4_mul(off2, u2)));
+                accV = wasm_f32x4_add(accV, term);
+            }
+            alignas(16) float outH[4], outV[4];
+            wasm_v128_store(outH, accH);
+            wasm_v128_store(outV, accV);
+            hx += outH[0] + vScale * outV[0];
+            hy += outH[1] + vScale * outV[1];
+            hz += outH[2] + vScale * outV[2];
+        } else {
+            for (int idx = begin; idx < end; ++idx) {
+                const Edge2& e2 = pE2[idx];
+                v128_t dT = wasm_v128_and(wasm_v128_load(&e2.dtx), maskXYZ);
+                v128_t qj = wasm_v128_load(&pQ4W[e2.j]);
+                v128_t wj = wasm_i32x4_shuffle(qj, qj, 3, 3, 3, 3);
+                accH = wasm_f32x4_add(accH, wasm_f32x4_mul(wj, dT));
+            }
+            alignas(16) float outH[4];
+            wasm_v128_store(outH, accH);
+            hx += outH[0];
+            hy += outH[1];
+            hz += outH[2];
+        }
+#else
+        if (hasVisc) {
+            float vxSum = 0.0f, vySum = 0.0f, vzSum = 0.0f;
+            for (int idx = begin; idx < end; ++idx) {
+                const Edge2& e2 = pE2[idx];
+                const Q4W& qj = pQ4W[e2.j];
+                hx += qj.w * e2.dtx;
+                hy += qj.w * e2.dty;
+                hz += qj.w * e2.dtz;
+
+                float ux = qi.x - qj.x;
+                float uy = qi.y - qj.y;
+                float uz = qi.z - qj.z;
+                vxSum += e2.v0 * ux + e2.v3 * uy + e2.v4 * uz;
+                vySum += e2.v3 * ux + e2.v1 * uy + e2.v5 * uz;
+                vzSum += e2.v4 * ux + e2.v5 * uy + e2.v2 * uz;
+            }
+            hx += vScale * vxSum;
+            hy += vScale * vySum;
+            hz += vScale * vzSum;
+        } else {
+            for (int idx = begin; idx < end; ++idx) {
+                const Edge2& e2 = pE2[idx];
+                float wj = pQ4W[e2.j].w;
+                hx += wj * e2.dtx;
+                hy += wj * e2.dty;
+                hz += wj * e2.dtz;
             }
         }
+#endif
+
+        pOutX[i] = hx;
+        pOutY[i] = hy;
+        pOutZ[i] = hz;
     }
 
-    // 4. Gauss-Newton SPD Hessian for pairwise repulsion dt^2 * H_rep * q
-    if (kRep > 0.0f) {
-        const float repScale = kRep * spacing * dt2;
-        const float repD2 = repDHat * repDHat;
-
-        for (int i = 0; i < numParticles; ++i) {
-            int begin = adjOffsets[i];
-            int end = adjOffsets[i + 1];
-            for (int idx = begin; idx < end; ++idx) {
-                int j = adjIds[idx];
-                if (j <= i) continue;
-
-                float rx = positions[i * 3 + 0] - positions[j * 3 + 0];
-                float ry = positions[i * 3 + 1] - positions[j * 3 + 1];
-                float rz = positions[i * 3 + 2] - positions[j * 3 + 2];
-                float r2 = rx * rx + ry * ry + rz * rz;
-                if (r2 >= repD2 || r2 <= 1e-12f) continue;
-
-                float invR2 = 1.0f / r2;
-                float qdot = rx * (q[i * 3 + 0] - q[j * 3 + 0])
-                           + ry * (q[i * 3 + 1] - q[j * 3 + 1])
-                           + rz * (q[i * 3 + 2] - q[j * 3 + 2]);
-                float hCoeff = repScale * invR2 * qdot;
-
-                float hx = hCoeff * rx;
-                float hy = hCoeff * ry;
-                float hz = hCoeff * rz;
-
-                outHq[i * 3 + 0] += hx;
-                outHq[i * 3 + 1] += hy;
-                outHq[i * 3 + 2] += hz;
-                outHq[j * 3 + 0] -= hx;
-                outHq[j * 3 + 1] -= hy;
-                outHq[j * 3 + 2] -= hz;
-            }
-        }
+    // Pass 3: Sparse active repulsion pairs
+    const int nRep = static_cast<int>(activeRepPairs.size());
+    const ActiveRepPair* __restrict__ repPtr = activeRepPairs.data();
+    for (int k = 0; k < nRep; ++k) {
+        const ActiveRepPair& p = repPtr[k];
+        const Q4W& qi = pQ4W[p.i];
+        const Q4W& qj = pQ4W[p.j];
+        float dot = p.ux * (qi.x - qj.x)
+                  + p.uy * (qi.y - qj.y)
+                  + p.uz * (qi.z - qj.z);
+        float hx = dot * p.ux;
+        float hy = dot * p.uy;
+        float hz = dot * p.uz;
+        pOutX[p.i] += hx; pOutY[p.i] += hy; pOutZ[p.i] += hz;
+        pOutX[p.j] -= hx; pOutY[p.j] -= hy; pOutZ[p.j] -= hz;
     }
 }
 
 int ImplicitSPHSolver::solvePCG(float dt) {
-    const int nDof = numParticles * 3;
     const float dt2 = dt * dt;
-    const float dt4 = dt2 * dt2;
-    const float bounds[3] = { boundsHalfX, boundsHalfY, boundsHalfZ };
+    const float repScale = kRep * spacing * dt2;
+    const float repD2 = repDHat * repDHat;
 
-    // Assemble Jacobi preconditioner (exact diagonal of H)
+    activeRepPairs.clear();
+
     for (int i = 0; i < numParticles; ++i) {
-        for (int a = 0; a < 3; ++a) {
-            int k = i * 3 + a;
-            float d = mass;
+        float pxi = posX[i], pyi = posY[i], pzi = posZ[i];
+        float wx = evalWallDiagAxis(pxi, boundsHalfX, wallDHat, wallKappa);
+        float wy = evalWallDiagAxis(pyi, boundsHalfY, wallDHat, wallKappa);
+        float wz = evalWallDiagAxis(pzi, boundsHalfZ, wallDHat, wallKappa);
 
-            float dLow = positions[k] + bounds[a];
-            if (dLow > 0.0f && dLow < wallDHat) {
-                float u = wallDHat - dLow;
-                d += wallKappa * (-2.0f * std::log(dLow / wallDHat) + (u * (wallDHat + 3.0f * dLow)) / (dLow * dLow));
-            }
-            float dHigh = bounds[a] - positions[k];
-            if (dHigh > 0.0f && dHigh < wallDHat) {
-                float u = wallDHat - dHigh;
-                d += wallKappa * (-2.0f * std::log(dHigh / wallDHat) + (u * (wallDHat + 3.0f * dHigh)) / (dHigh * dHigh));
-            }
-            diagH[k] = d;
-        }
+        wallMassDiagX[i] = mass + wx;
+        wallMassDiagY[i] = mass + wy;
+        wallMassDiagZ[i] = mass + wz;
+
+        diagHX[i] = staticDiagHX[i] + wx;
+        diagHY[i] = staticDiagHY[i] + wy;
+        diagHZ[i] = staticDiagHZ[i] + wz;
     }
 
-    for (int i = 0; i < numParticles; ++i) {
-        {
-            float a = kI * restVolume * jPrev[i] * jPrev[i] * dt4;
-            diagH[i * 3 + 0] += a * selfD[i * 3 + 0] * selfD[i * 3 + 0];
-            diagH[i * 3 + 1] += a * selfD[i * 3 + 1] * selfD[i * 3 + 1];
-            diagH[i * 3 + 2] += a * selfD[i * 3 + 2] * selfD[i * 3 + 2];
-
+    if (kRep > 0.0f) {
+        for (int i = 0; i < numParticles; ++i) {
+            float pxi = posX[i], pyi = posY[i], pzi = posZ[i];
             int begin = adjOffsets[i];
             int end = adjOffsets[i + 1];
             for (int idx = begin; idx < end; ++idx) {
-                int j = adjIds[idx];
-                diagH[j * 3 + 0] += a * adjD[idx * 3 + 0] * adjD[idx * 3 + 0];
-                diagH[j * 3 + 1] += a * adjD[idx * 3 + 1] * adjD[idx * 3 + 1];
-                diagH[j * 3 + 2] += a * adjD[idx * 3 + 2] * adjD[idx * 3 + 2];
-            }
-        }
-
-        if (viscosity > 0.0f) {
-            const float vScale = viscosity * dt;
-            int begin = adjOffsets[i];
-            int end = adjOffsets[i + 1];
-            for (int idx = begin; idx < end; ++idx) {
-                const float* V = &adjV[idx * 6];
-                diagH[i * 3 + 0] += vScale * V[0];
-                diagH[i * 3 + 1] += vScale * V[1];
-                diagH[i * 3 + 2] += vScale * V[2];
-            }
-        }
-
-        if (kRep > 0.0f) {
-            const float repScale = kRep * spacing * dt2;
-            const float repD2 = repDHat * repDHat;
-            int begin = adjOffsets[i];
-            int end = adjOffsets[i + 1];
-            for (int idx = begin; idx < end; ++idx) {
-                int j = adjIds[idx];
+                int j = edges1[idx].j;
                 if (j <= i) continue;
-
-                float rx = positions[i * 3 + 0] - positions[j * 3 + 0];
-                float ry = positions[i * 3 + 1] - positions[j * 3 + 1];
-                float rz = positions[i * 3 + 2] - positions[j * 3 + 2];
+                float rx = pxi - posX[j];
+                float ry = pyi - posY[j];
+                float rz = pzi - posZ[j];
                 float r2 = rx * rx + ry * ry + rz * rz;
-                if (r2 >= repD2 || r2 <= 1e-12f) continue;
+                if (r2 < repD2 && r2 > 1e-12f) {
+                    float s = std::sqrt(repScale / r2);
+                    float ux = s * rx;
+                    float uy = s * ry;
+                    float uz = s * rz;
+                    activeRepPairs.push_back({ i, j, ux, uy, uz });
 
-                float c = repScale / r2;
-                float dxx = c * rx * rx;
-                float dyy = c * ry * ry;
-                float dzz = c * rz * rz;
-                diagH[i * 3 + 0] += dxx;
-                diagH[i * 3 + 1] += dyy;
-                diagH[i * 3 + 2] += dzz;
-                diagH[j * 3 + 0] += dxx;
-                diagH[j * 3 + 1] += dyy;
-                diagH[j * 3 + 2] += dzz;
+                    float dxx = ux * ux;
+                    float dyy = uy * uy;
+                    float dzz = uz * uz;
+                    diagHX[i] += dxx; diagHY[i] += dyy; diagHZ[i] += dzz;
+                    diagHX[j] += dxx; diagHY[j] += dyy; diagHZ[j] += dzz;
+                }
             }
         }
     }
 
-    std::fill(stepDir.begin(), stepDir.end(), 0.0f);
     double rDotZ = 0.0;
     double gNorm2 = 0.0;
-
-    for (int k = 0; k < nDof; ++k) {
-        float r = -grad[k];
-        pcgR[k] = r;
-        float z = r / std::max(diagH[k], 1e-8f);
-        pcgZ[k] = z;
-        pcgP[k] = z;
-        rDotZ += static_cast<double>(r) * z;
-        gNorm2 += static_cast<double>(r) * r;
-    }
+    sph_simd::pcg_init_soa(numParticles, nPad,
+                           gradX.data(), gradY.data(), gradZ.data(),
+                           diagHX.data(), diagHY.data(), diagHZ.data(),
+                           pcgRX.data(), pcgRY.data(), pcgRZ.data(),
+                           pcgZX.data(), pcgZY.data(), pcgZZ.data(),
+                           pcgPX.data(), pcgPY.data(), pcgPZ.data(),
+                           stepDirX.data(), stepDirY.data(), stepDirZ.data(),
+                           rDotZ, gNorm2);
 
     if (gNorm2 < 1e-16) {
         return 0;
@@ -747,37 +921,34 @@ int ImplicitSPHSolver::solvePCG(float dt) {
     int iter = 0;
 
     for (; iter < maxIters; ++iter) {
-        multiplyHessian(dt, pcgP, pcgAp);
+        multiplyHessian(dt, pcgPX, pcgPY, pcgPZ, pcgApX, pcgApY, pcgApZ);
 
-        double pDotAp = 0.0;
-        for (int k = 0; k < nDof; ++k) {
-            pDotAp += static_cast<double>(pcgP[k]) * pcgAp[k];
-        }
+        double pDotAp = sph_simd::dot3_soa(nPad,
+                                           pcgPX.data(), pcgPY.data(), pcgPZ.data(),
+                                           pcgApX.data(), pcgApY.data(), pcgApZ.data());
         if (pDotAp <= 1e-20) break;
 
-        double alpha = rDotZ / pDotAp;
+        float alpha = static_cast<float>(rDotZ / pDotAp);
         double newRDotZ = 0.0;
         double newRNorm2 = 0.0;
-
-        for (int k = 0; k < nDof; ++k) {
-            stepDir[k] += static_cast<float>(alpha * pcgP[k]);
-            float rNew = pcgR[k] - static_cast<float>(alpha * pcgAp[k]);
-            pcgR[k] = rNew;
-            float zNew = rNew / std::max(diagH[k], 1e-8f);
-            pcgZ[k] = zNew;
-            newRDotZ += static_cast<double>(rNew) * zNew;
-            newRNorm2 += static_cast<double>(rNew) * rNew;
-        }
+        sph_simd::pcg_update_rz_soa(numParticles, nPad, alpha,
+                                    diagHX.data(), diagHY.data(), diagHZ.data(),
+                                    pcgPX.data(), pcgPY.data(), pcgPZ.data(),
+                                    pcgApX.data(), pcgApY.data(), pcgApZ.data(),
+                                    stepDirX.data(), stepDirY.data(), stepDirZ.data(),
+                                    pcgRX.data(), pcgRY.data(), pcgRZ.data(),
+                                    pcgZX.data(), pcgZY.data(), pcgZZ.data(),
+                                    newRDotZ, newRNorm2);
 
         if (newRNorm2 <= tol2) {
             ++iter;
             break;
         }
 
-        double beta = newRDotZ / std::max(rDotZ, 1e-30);
-        for (int k = 0; k < nDof; ++k) {
-            pcgP[k] = pcgZ[k] + static_cast<float>(beta * pcgP[k]);
-        }
+        float beta = static_cast<float>(newRDotZ / std::max(rDotZ, 1e-30));
+        sph_simd::pcg_update_p_soa(numParticles, nPad, beta,
+                                   pcgZX.data(), pcgZY.data(), pcgZZ.data(),
+                                   pcgPX.data(), pcgPY.data(), pcgPZ.data());
         rDotZ = newRDotZ;
     }
 
@@ -786,99 +957,102 @@ int ImplicitSPHSolver::solvePCG(float dt) {
 
 void ImplicitSPHSolver::step(float dt, int substeps) {
     float subDt = dt / static_cast<float>(std::max(1, substeps));
-    const float bounds[3] = { boundsHalfX, boundsHalfY, boundsHalfZ };
     const float eps = 5e-3f;
     const int maxNewtonIters = 5;
+    const float margin = 1e-4f;
+    const float invDt = 1.0f / subDt;
 
     for (int s = 0; s < std::max(1, substeps); ++s) {
-        // Store x^n and compute predictive position x_hat = x^n + h*v^n + h^2 * g
-        xPrev = positions;
         for (int i = 0; i < numParticles; ++i) {
-            // Keep strictly interior in case external interaction pushed a particle near wall
-            for (int a = 0; a < 3; ++a) {
-                int k = i * 3 + a;
-                float margin = 1e-4f;
-                xPrev[k] = std::clamp(xPrev[k], -bounds[a] + margin, bounds[a] - margin);
-                positions[k] = xPrev[k];
-            }
-            xHat[i * 3 + 0] = xPrev[i * 3 + 0] + subDt * velocities[i * 3 + 0];
-            xHat[i * 3 + 1] = xPrev[i * 3 + 1] + subDt * velocities[i * 3 + 1] + subDt * subDt * gravityY;
-            xHat[i * 3 + 2] = xPrev[i * 3 + 2] + subDt * velocities[i * 3 + 2];
+            float px = std::clamp(positions[i * 3 + 0], -boundsHalfX + margin, boundsHalfX - margin);
+            float py = std::clamp(positions[i * 3 + 1], -boundsHalfY + margin, boundsHalfY - margin);
+            float pz = std::clamp(positions[i * 3 + 2], -boundsHalfZ + margin, boundsHalfZ - margin);
+
+            tmpXPrevX[i] = px;
+            tmpXPrevY[i] = py;
+            tmpXPrevZ[i] = pz;
+
+            tmpXHatX[i] = px + subDt * velocities[i * 3 + 0];
+            tmpXHatY[i] = py + subDt * velocities[i * 3 + 1] + subDt * subDt * gravityY;
+            tmpXHatZ[i] = pz + subDt * velocities[i * 3 + 2];
         }
 
-        // Precompute neighbor graph, Spiky density, d_ij, and V_ij at x^n
         buildNeighborGraphAndPrecompute(subDt);
 
-        // Newton optimization loop
         for (int it = 0; it < maxNewtonIters; ++it) {
-            float e0 = evaluateEnergyAndGrad(subDt, true, positions, grad);
+            float e0 = evaluateEnergyAndGrad(subDt, true, posX, posY, posZ);
             solvePCG(subDt);
 
-            // Compute directional derivative g^T p and max wall-safe step alphaMax
             double gDotP = 0.0;
             float alphaMax = 1.0f;
             float maxStepInf = 0.0f;
 
-            for (int i = 0; i < numParticles; ++i) {
-                for (int a = 0; a < 3; ++a) {
-                    int k = i * 3 + a;
-                    float pk = stepDir[k];
-                    gDotP += static_cast<double>(grad[k]) * pk;
-                    maxStepInf = std::max(maxStepInf, std::abs(pk));
-
-                    if (pk < 0.0f) {
-                        float dLow = positions[k] + bounds[a];
-                        if (dLow + pk <= 0.1f * dLow) {
-                            alphaMax = std::min(alphaMax, 0.9f * dLow / (-pk));
-                        }
-                    } else if (pk > 0.0f) {
-                        float dHigh = bounds[a] - positions[k];
-                        if (dHigh - pk <= 0.1f * dHigh) {
-                            alphaMax = std::min(alphaMax, 0.9f * dHigh / pk);
-                        }
+            auto checkWallStep = [&](float pos, float bound, float pk) {
+                if (pk < 0.0f) {
+                    float dLow = pos + bound;
+                    if (dLow + pk <= 0.1f * dLow) {
+                        alphaMax = std::min(alphaMax, 0.9f * dLow / (-pk));
+                    }
+                } else if (pk > 0.0f) {
+                    float dHigh = bound - pos;
+                    if (dHigh - pk <= 0.1f * dHigh) {
+                        alphaMax = std::min(alphaMax, 0.9f * dHigh / pk);
                     }
                 }
+            };
+
+            for (int i = 0; i < numParticles; ++i) {
+                float pkx = stepDirX[i], pky = stepDirY[i], pkz = stepDirZ[i];
+                gDotP += static_cast<double>(gradX[i]) * pkx
+                       + static_cast<double>(gradY[i]) * pky
+                       + static_cast<double>(gradZ[i]) * pkz;
+                maxStepInf = std::max(maxStepInf, std::max(std::abs(pkx), std::max(std::abs(pky), std::abs(pkz))));
+
+                checkWallStep(posX[i], boundsHalfX, pkx);
+                checkWallStep(posY[i], boundsHalfY, pky);
+                checkWallStep(posZ[i], boundsHalfZ, pkz);
             }
 
             if (maxStepInf / subDt <= eps || gDotP >= 0.0) {
                 break;
             }
 
-            // Backtracking Armijo line search
             float alpha = alphaMax;
             bool accepted = false;
             for (int ls = 0; ls < 16; ++ls) {
-                for (int k = 0; k < numParticles * 3; ++k) {
-                    xTrial[k] = positions[k] + alpha * stepDir[k];
-                }
-                float eTrial = evaluateEnergyAndGrad(subDt, false, xTrial, grad);
+                sph_simd::axpy3_soa(numParticles, nPad, alpha,
+                                    posX.data(), posY.data(), posZ.data(),
+                                    stepDirX.data(), stepDirY.data(), stepDirZ.data(),
+                                    xTrialX.data(), xTrialY.data(), xTrialZ.data());
+                float eTrial = evaluateEnergyAndGrad(subDt, false, xTrialX, xTrialY, xTrialZ);
                 if (eTrial <= e0 + 1e-4 * alpha * gDotP) {
-                    positions = xTrial;
+                    posX.swap(xTrialX);
+                    posY.swap(xTrialY);
+                    posZ.swap(xTrialZ);
                     accepted = true;
                     break;
                 }
                 alpha *= 0.5f;
             }
 
-            if (!accepted) {
-                break;
-            }
-
-            if ((alpha * maxStepInf) / subDt <= eps) {
+            if (!accepted || (alpha * maxStepInf) / subDt <= eps) {
                 break;
             }
         }
 
-        // Advect Updated-Lagrangian volume ratio J^{n+1} = max(0.2, J^n * (1 + dt * div(v)))
-        evaluateEnergyAndGrad(subDt, false, positions, grad);
+        evaluateEnergyAndGrad(subDt, false, posX, posY, posZ);
         for (int i = 0; i < numParticles; ++i) {
             jPrev[i] = std::max(0.2f, jCurr[i]);
         }
 
-        // Update velocity: v^{n+1} = (x^{n+1} - x^n) / h
-        float invDt = 1.0f / subDt;
-        for (int k = 0; k < numParticles * 3; ++k) {
-            velocities[k] = (positions[k] - xPrev[k]) * invDt;
+        for (int i = 0; i < numParticles; ++i) {
+            float px = posX[i], py = posY[i], pz = posZ[i];
+            positions[i * 3 + 0] = px;
+            positions[i * 3 + 1] = py;
+            positions[i * 3 + 2] = pz;
+            velocities[i * 3 + 0] = (px - xPrevX[i]) * invDt;
+            velocities[i * 3 + 1] = (py - xPrevY[i]) * invDt;
+            velocities[i * 3 + 2] = (pz - xPrevZ[i]) * invDt;
         }
     }
 }
