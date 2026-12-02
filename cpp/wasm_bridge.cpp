@@ -2,6 +2,7 @@
 #include <emscripten/val.h>
 #include "solvers/SPHFluidSolver.h"
 #include "solvers/ImplicitSPHSolver.h"
+#include "solvers/AdaptiveMLSSPHSolver.h"
 
 class SimEngine {
 public:
@@ -85,6 +86,52 @@ public:
     }
 };
 
+class AdaptiveMLSSimEngine {
+public:
+    AdaptiveMLSSPHSolver solver;
+
+    AdaptiveMLSSimEngine() : solver() {}
+
+    int getParticleCount() const {
+        return solver.getParticleCount();
+    }
+
+    float getSpacing() const {
+        return solver.getSpacing();
+    }
+
+    void step(float dt, int substeps) {
+        solver.step(dt, substeps);
+    }
+
+    void reset() {
+        solver.resetDamBreak();
+    }
+
+    void setParams(float kI, float viscosity, float gravityY, int kNeighbors) {
+        solver.kI = kI;
+        solver.viscosity = viscosity;
+        solver.gravityY = gravityY;
+        solver.kNeighbors = kNeighbors;
+    }
+
+    void setUseAdaptiveRadius(bool enabled) {
+        solver.useAdaptiveRadius = enabled;
+    }
+
+    void applyMouseForce(float ox, float oy, float oz,
+                         float dx, float dy, float dz,
+                         float vx, float vy, float vz) {
+        solver.applyMouseForce(ox, oy, oz, dx, dy, dz, vx, vy, vz);
+    }
+
+    emscripten::val getPositionView() {
+        return emscripten::val(
+            emscripten::typed_memory_view(solver.positions.size(), solver.positions.data())
+        );
+    }
+};
+
 EMSCRIPTEN_BINDINGS(sim_module) {
     emscripten::class_<SimEngine>("SimEngine")
         .constructor<>()
@@ -105,4 +152,15 @@ EMSCRIPTEN_BINDINGS(sim_module) {
         .function("setParams", &ImplicitSimEngine::setParams)
         .function("applyMouseForce", &ImplicitSimEngine::applyMouseForce)
         .function("getPositionView", &ImplicitSimEngine::getPositionView);
+
+    emscripten::class_<AdaptiveMLSSimEngine>("AdaptiveMLSSimEngine")
+        .constructor<>()
+        .function("getParticleCount", &AdaptiveMLSSimEngine::getParticleCount)
+        .function("getSpacing", &AdaptiveMLSSimEngine::getSpacing)
+        .function("step", &AdaptiveMLSSimEngine::step)
+        .function("reset", &AdaptiveMLSSimEngine::reset)
+        .function("setParams", &AdaptiveMLSSimEngine::setParams)
+        .function("setUseAdaptiveRadius", &AdaptiveMLSSimEngine::setUseAdaptiveRadius)
+        .function("applyMouseForce", &AdaptiveMLSSimEngine::applyMouseForce)
+        .function("getPositionView", &AdaptiveMLSSimEngine::getPositionView);
 }

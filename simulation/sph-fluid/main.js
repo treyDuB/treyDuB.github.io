@@ -13,7 +13,43 @@ async function init() {
     },
   });
 
-  const engine = new Module.ImplicitSimEngine();
+  const ENGINE_OPTIONS = {
+    ADAPTIVE_MLS: 'Adaptive MLS-SPH',
+    FIXED_MLS: 'Fixed-Radius MLS-SPH',
+    IMPLICIT_SPH: 'Implicit SPH',
+  };
+
+  const hasAdaptiveMLS = typeof Module.AdaptiveMLSSimEngine === 'function';
+  if (!hasAdaptiveMLS) {
+    console.warn('AdaptiveMLSSimEngine not found in physics.wasm; rebuild WASM with em++ to enable it.');
+  }
+
+  const params = {
+    engine: hasAdaptiveMLS ? ENGINE_OPTIONS.ADAPTIVE_MLS : ENGINE_OPTIONS.IMPLICIT_SPH,
+    kNeighbors: 12,
+    stiffness: 300000.0,
+    viscosity: 0.0001,
+    gravityY: -9.81,
+    substeps: 1,
+    paused: false,
+    reset: () => engine.reset(),
+  };
+
+  const isMLSEngine = (engineType) =>
+    engineType === ENGINE_OPTIONS.ADAPTIVE_MLS || engineType === ENGINE_OPTIONS.FIXED_MLS;
+
+  const createEngine = (engineType) => {
+    if (isMLSEngine(engineType) && hasAdaptiveMLS) {
+      const mlsEngine = new Module.AdaptiveMLSSimEngine();
+      if (typeof mlsEngine.setUseAdaptiveRadius === 'function') {
+        mlsEngine.setUseAdaptiveRadius(engineType === ENGINE_OPTIONS.ADAPTIVE_MLS);
+      }
+      return mlsEngine;
+    }
+    return new Module.ImplicitSimEngine();
+  };
+
+  let engine = createEngine(params.engine);
   const PARTICLE_COUNT = engine.getParticleCount();
 
   // Scene, Camera, Renderer
@@ -75,20 +111,47 @@ async function init() {
   scene.add(particleMesh);
 
   // GUI Controls
-  const params = {
-    stiffness: 300000.0,
-    viscosity: 0.0001,
-    gravityY: -9.81,
-    substeps: 1,
-    paused: false,
-    reset: () => engine.reset(),
-  };
-
   const syncSolverParams = () => {
-    engine.setParams(params.stiffness, params.viscosity, params.gravityY);
+    if (isMLSEngine(params.engine) && hasAdaptiveMLS) {
+      engine.setParams(params.stiffness, params.viscosity, params.gravityY, params.kNeighbors);
+    } else {
+      engine.setParams(params.stiffness, params.viscosity, params.gravityY);
+    }
+  };
+  syncSolverParams();
+
+  const gui = new GUI({ title: 'SPH Fluid Simulation' });
+  let kNeighborsController = null;
+
+  const updateKNeighborsVisibility = () => {
+    if (!kNeighborsController) return;
+    if (params.engine === ENGINE_OPTIONS.ADAPTIVE_MLS) {
+      kNeighborsController.show();
+    } else {
+      kNeighborsController.hide();
+    }
   };
 
-  const gui = new GUI({ title: 'Implicit SPH Fluid' });
+  const availableEngines = hasAdaptiveMLS
+    ? [ENGINE_OPTIONS.ADAPTIVE_MLS, ENGINE_OPTIONS.FIXED_MLS, ENGINE_OPTIONS.IMPLICIT_SPH]
+    : [ENGINE_OPTIONS.IMPLICIT_SPH];
+
+  gui
+    .add(params, 'engine', availableEngines)
+    .name('Engine')
+    .onChange((nextEngine) => {
+      engine.delete();
+      engine = createEngine(nextEngine);
+      syncSolverParams();
+      updateKNeighborsVisibility();
+    });
+
+  kNeighborsController = gui
+    .add(params, 'kNeighbors', 6, 32, 1)
+    .name('K Neighbors')
+    .onChange(syncSolverParams);
+  updateKNeighborsVisibility();
+
   gui.add(params, 'stiffness', 10000.0, 1500000.0, 10000.0).name('Bulk Modulus (k_I)').onChange(syncSolverParams);
   gui.add(params, 'viscosity', 0.0, 0.002, 0.00005).name('Viscosity (nu)').onChange(syncSolverParams);
   gui.add(params, 'gravityY', -20.0, 5.0, 0.1).name('Gravity Y').onChange(syncSolverParams);

@@ -22,7 +22,11 @@ public:
 
     // Log-barrier wall parameters
     float wallDHat = 0.024f;        // Barrier activation distance (< 0.5 * spacing so initial grid starts barrier-free)
-    float wallKappa = 0.05f;        // Barrier stiffness
+    float wallKappa = 1.0f;         // Barrier stiffness
+
+    // Pairwise short-range repulsion parameters
+    float repDHat = 0.04f;          // Repulsion activation distance (0.8 * spacing < spacing)
+    float kRep = 50000.0f;          // Pairwise repulsion stiffness (Pa)
 
     // Initialization-defined parameters
     float mass = 0.0f;              // mass = restDensity * spacing^3
