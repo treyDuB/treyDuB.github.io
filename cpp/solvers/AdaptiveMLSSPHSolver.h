@@ -1,4 +1,5 @@
 #pragma once
+#include "VolumeSplatter.h"
 #include <vector>
 
 class AdaptiveMLSSPHSolver {
@@ -9,6 +10,11 @@ public:
     std::vector<float> densities;
     std::vector<float> jPrev;       // Clamped J_i^n = min(restDensity / rho_i^n, 1.0)
     std::vector<float> hAdaptive;   // Per-particle adaptive support radius h_i
+    std::vector<float> defGrad;     // Packed 3x3 deformation gradient F_i [9 floats/particle]
+    std::vector<float> invDefGrad;  // Packed 3x3 inverse deformation gradient F_i^-1
+    std::vector<float> foamAttr;    // Per-particle strain-rate + vorticity magnitude
+    float deformRelaxation = 0.08f; // Viscoplastic relaxation rate toward isotropic J^(1/3)*I
+    sph_volume::VolumeGrid volumeGrid;
 
     // Adaptive K-NN & MLS parameters
     bool useAdaptiveRadius = true;  // True: adaptive K-NN h_i; False: fixed radius hbar
@@ -48,6 +54,7 @@ public:
     void applyMouseForce(float ox, float oy, float oz,
                          float dx, float dy, float dz,
                          float vx, float vy, float vz);
+    void computeVolumeGrid(int nx, int ny, int nz, float radiusScale);
 
 private:
     struct NeighborCand {
@@ -109,6 +116,7 @@ private:
     std::vector<float> tmpXPrevX, tmpXPrevY, tmpXPrevZ;
     std::vector<float> tmpXHatX, tmpXHatY, tmpXHatZ;
     std::vector<float> tmpJPrev;
+    std::vector<float> tmpDefGrad;
     std::vector<int> cellCount;
     std::vector<int> particleCell;
     std::vector<int> cellStart;

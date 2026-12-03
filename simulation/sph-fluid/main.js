@@ -2,6 +2,66 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { GUI } from 'lil-gui';
 import createPhysicsModule from '../../src/shared/physics.js';
+import {
+  VolumetricFluidRenderer,
+  VOLUMETRIC_QUALITY_PRESETS,
+  VOLUMETRIC_SHADING_MODES,
+} from './VolumetricFluidRenderer.js';
+
+function createBackdropFloor() {
+  const geo = new THREE.PlaneGeometry(6.0, 6.0);
+  const mat = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    uniforms: {
+      uTankHalf: { value: new THREE.Vector2(0.5, 0.25) },
+    },
+    vertexShader: /* glsl */ `
+      varying vec3 vWorldPos;
+      void main() {
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWorldPos = wp.xyz;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      precision highp float;
+      varying vec3 vWorldPos;
+      uniform vec2 uTankHalf;
+
+      float gridLine(vec2 coord, float spacing, float width) {
+        vec2 p = coord / spacing;
+        vec2 grid = abs(fract(p - 0.5) - 0.5) / (fwidth(p) * width + 1e-4);
+        float line = min(grid.x, grid.y);
+        return 1.0 - clamp(line, 0.0, 1.0);
+      }
+
+      void main() {
+        float dist = length(vWorldPos.xz);
+        float fade = 1.0 - smoothstep(1.2, 2.9, dist);
+        if (fade <= 0.001) discard;
+
+        float minor = gridLine(vWorldPos.xz, 0.125, 1.0);
+        float major = gridLine(vWorldPos.xz, 0.5, 1.35);
+
+        // Highlight tank footprint with subtle slate-teal tint for refraction contrast
+        bool inTank = abs(vWorldPos.x) <= uTankHalf.x && abs(vWorldPos.z) <= uTankHalf.y;
+        vec3 base = inTank ? vec3(0.08, 0.11, 0.17) : vec3(0.055, 0.068, 0.095);
+        vec3 col = base
+          + vec3(0.06, 0.10, 0.16) * minor * 0.65
+          + vec3(0.11, 0.20, 0.30) * major * 0.9;
+
+        gl_FragColor = vec4(col, fade * 0.92);
+      }
+    `,
+  });
+
+  const floor = new THREE.Mesh(geo, mat);
+  floor.rotation.x = -Math.PI / 2;
+  floor.position.y = -0.502;
+  floor.renderOrder = -1;
+  return floor;
+}
 
 async function init() {
   const Module = await createPhysicsModule({
@@ -19,21 +79,15 @@ async function init() {
     IMPLICIT_SPH: 'Implicit SPH',
   };
 
+  const RENDER_MODES = {
+    PARTICLES: 'Particles',
+    VOLUMETRIC: 'Volumetric',
+  };
+
   const hasAdaptiveMLS = typeof Module.AdaptiveMLSSimEngine === 'function';
   if (!hasAdaptiveMLS) {
     console.warn('AdaptiveMLSSimEngine not found in physics.wasm; rebuild WASM with em++ to enable it.');
   }
-
-  const params = {
-    engine: hasAdaptiveMLS ? ENGINE_OPTIONS.ADAPTIVE_MLS : ENGINE_OPTIONS.IMPLICIT_SPH,
-    kNeighbors: 12,
-    stiffness: 300000.0,
-    viscosity: 0.0001,
-    gravityY: -9.81,
-    substeps: 1,
-    paused: false,
-    reset: () => engine.reset(),
-  };
 
   const isMLSEngine = (engineType) =>
     engineType === ENGINE_OPTIONS.ADAPTIVE_MLS || engineType === ENGINE_OPTIONS.FIXED_MLS;
@@ -49,7 +103,34 @@ async function init() {
     return new Module.ImplicitSimEngine();
   };
 
-  let engine = createEngine(params.engine);
+  const initialEngineType = hasAdaptiveMLS ? ENGINE_OPTIONS.ADAPTIVE_MLS : ENGINE_OPTIONS.IMPLICIT_SPH;
+  let engine = createEngine(initialEngineType);
+  const hasVolumetricWasm = typeof engine.updateVolumeGrid === 'function';
+  if (!hasVolumetricWasm) {
+    console.warn('Volume grid APIs not found in physics.wasm; rebuild WASM with em++ to enable Volumetric mode.');
+  }
+
+  const params = {
+    engine: initialEngineType,
+    renderMode: hasVolumetricWasm ? RENDER_MODES.VOLUMETRIC : RENDER_MODES.PARTICLES,
+    showBackdrop: true,
+    volShading: 'Water (Hybrid)',
+    volQuality: 'Medium (64×64×32)',
+    isoThreshold: 0.42,
+    splatScale: 1.35,
+    deformRelax: 0.08,
+    absorption: 1.0,
+    foamStrength: 1.0,
+    refraction: 0.045,
+    kNeighbors: 12,
+    stiffness: 300000.0,
+    viscosity: 0.0001,
+    gravityY: -9.81,
+    substeps: 1,
+    paused: false,
+    reset: () => engine.reset(),
+  };
+
   const PARTICLE_COUNT = engine.getParticleCount();
 
   // Scene, Camera, Renderer
@@ -92,6 +173,11 @@ async function init() {
   );
   scene.add(tankWireframe);
 
+  // Subtle floor grid backdrop (for volumetric refraction contrast)
+  const backdropFloor = createBackdropFloor();
+  backdropFloor.visible = params.showBackdrop;
+  scene.add(backdropFloor);
+
   // InstancedMesh for fluid particles (single draw call)
   const particleRadius = engine.getSpacing() * 0.5;
   const particleGeo = new THREE.SphereGeometry(particleRadius, 12, 10);
@@ -110,6 +196,13 @@ async function init() {
   }
   scene.add(particleMesh);
 
+  // Volumetric Fluid Renderer (GPU Gems 3 Ch. 30 Hybrid Raymarcher)
+  const volumetricRenderer = new VolumetricFluidRenderer(renderer, scene, {
+    x: 1.0,
+    y: 1.0,
+    z: 0.5,
+  });
+
   // GUI Controls
   const syncSolverParams = () => {
     if (isMLSEngine(params.engine) && hasAdaptiveMLS) {
@@ -117,11 +210,15 @@ async function init() {
     } else {
       engine.setParams(params.stiffness, params.viscosity, params.gravityY);
     }
+    if (typeof engine.setDeformParams === 'function') {
+      engine.setDeformParams(params.deformRelax);
+    }
   };
   syncSolverParams();
 
   const gui = new GUI({ title: 'SPH Fluid Simulation' });
   let kNeighborsController = null;
+  let volumetricFolder = null;
 
   const updateKNeighborsVisibility = () => {
     if (!kNeighborsController) return;
@@ -129,6 +226,19 @@ async function init() {
       kNeighborsController.show();
     } else {
       kNeighborsController.hide();
+    }
+  };
+
+  const updateRendererVisibility = () => {
+    const isVolumetric = params.renderMode === RENDER_MODES.VOLUMETRIC && typeof engine.updateVolumeGrid === 'function';
+    particleMesh.visible = !isVolumetric;
+    volumetricRenderer.setVisible(isVolumetric);
+    if (volumetricFolder) {
+      if (isVolumetric) {
+        volumetricFolder.show();
+      } else {
+        volumetricFolder.hide();
+      }
     }
   };
 
@@ -144,7 +254,43 @@ async function init() {
       engine = createEngine(nextEngine);
       syncSolverParams();
       updateKNeighborsVisibility();
+      updateRendererVisibility();
     });
+
+  const renderModes = hasVolumetricWasm
+    ? [RENDER_MODES.PARTICLES, RENDER_MODES.VOLUMETRIC]
+    : [RENDER_MODES.PARTICLES];
+
+  gui
+    .add(params, 'renderMode', renderModes)
+    .name('Renderer')
+    .onChange(updateRendererVisibility);
+
+  gui
+    .add(params, 'showBackdrop')
+    .name('Show Backdrop')
+    .onChange((visible) => {
+      backdropFloor.visible = visible;
+    });
+
+  volumetricFolder = gui.addFolder('Volumetric');
+  volumetricFolder
+    .add(params, 'volShading', Object.keys(VOLUMETRIC_SHADING_MODES))
+    .name('Shading');
+  volumetricFolder
+    .add(params, 'volQuality', Object.keys(VOLUMETRIC_QUALITY_PRESETS))
+    .name('Quality');
+  volumetricFolder.add(params, 'isoThreshold', 0.2, 0.8, 0.01).name('Iso Threshold');
+  volumetricFolder.add(params, 'splatScale', 0.8, 2.2, 0.05).name('Splat Scale');
+  volumetricFolder
+    .add(params, 'deformRelax', 0.0, 0.5, 0.01)
+    .name('Deform Relax')
+    .onChange(syncSolverParams);
+  volumetricFolder.add(params, 'absorption', 0.2, 4.0, 0.05).name('Absorption');
+  volumetricFolder.add(params, 'foamStrength', 0.0, 3.0, 0.05).name('Foam Strength');
+  volumetricFolder.add(params, 'refraction', 0.0, 0.15, 0.005).name('Refraction');
+  volumetricFolder.close();
+  updateRendererVisibility();
 
   kNeighborsController = gui
     .add(params, 'kNeighbors', 6, 32, 1)
@@ -155,7 +301,9 @@ async function init() {
   gui.add(params, 'stiffness', 10000.0, 1500000.0, 10000.0).name('Bulk Modulus (k_I)').onChange(syncSolverParams);
   gui.add(params, 'viscosity', 0.0, 0.002, 0.00005).name('Viscosity (nu)').onChange(syncSolverParams);
   gui.add(params, 'gravityY', -20.0, 5.0, 0.1).name('Gravity Y').onChange(syncSolverParams);
-  gui.add(params, 'substeps', 1, 4, 1).name('Substeps');
+  const substepsController = gui.add(params, 'substeps', 1, 4, 1).name('Substeps');
+  substepsController.domElement.style.borderBottom = '1px solid var(--widget-color)';
+  substepsController.domElement.style.paddingBottom = 'var(--spacing)';
   gui.add(params, 'paused').name('Pause');
   gui.add(params, 'reset').name('Reset Dam Break');
 
@@ -226,6 +374,7 @@ async function init() {
     camera.aspect = window.innerWidth / window.innerHeight;
     camera.updateProjectionMatrix();
     renderer.setSize(window.innerWidth, window.innerHeight);
+    volumetricRenderer.resize(window.innerWidth, window.innerHeight, renderer.getPixelRatio());
   });
 
   // Render & Simulation Loop with ~1s sliding-window FPS + step timer
@@ -251,19 +400,29 @@ async function init() {
       stepMs = performance.now() - t0;
     }
 
-    const positions = engine.getPositionView();
-    const matrixArray = particleMesh.instanceMatrix.array;
-    for (let i = 0; i < PARTICLE_COUNT; i++) {
-      const pIdx = i * 3;
-      const mIdx = i * 16;
-      matrixArray[mIdx + 12] = positions[pIdx];
-      matrixArray[mIdx + 13] = positions[pIdx + 1];
-      matrixArray[mIdx + 14] = positions[pIdx + 2];
-    }
-    particleMesh.instanceMatrix.needsUpdate = true;
-
     controls.update();
-    renderer.render(scene, camera);
+
+    const useVolumetric =
+      params.renderMode === RENDER_MODES.VOLUMETRIC && typeof engine.updateVolumeGrid === 'function';
+
+    if (useVolumetric) {
+      particleMesh.visible = false;
+      volumetricRenderer.render(camera, engine, params);
+    } else {
+      volumetricRenderer.setVisible(false);
+      particleMesh.visible = true;
+      const positions = engine.getPositionView();
+      const matrixArray = particleMesh.instanceMatrix.array;
+      for (let i = 0; i < PARTICLE_COUNT; i++) {
+        const pIdx = i * 3;
+        const mIdx = i * 16;
+        matrixArray[mIdx + 12] = positions[pIdx];
+        matrixArray[mIdx + 13] = positions[pIdx + 1];
+        matrixArray[mIdx + 14] = positions[pIdx + 2];
+      }
+      particleMesh.instanceMatrix.needsUpdate = true;
+      renderer.render(scene, camera);
+    }
 
     frameSamples.push({ time: frameTime, stepMs, isStepping });
     while (frameSamples.length > 2 && frameTime - frameSamples[0].time > FPS_WINDOW_MS) {

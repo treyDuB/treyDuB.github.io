@@ -15,6 +15,8 @@ SPHFluidSolver::SPHFluidSolver() {
     forces.assign(numParticles * 3, 0.0f);
     densities.assign(numParticles, 0.0f);
     pressures.assign(numParticles, 0.0f);
+    jApprox.assign(numParticles, 1.0f);
+    sph_volume::initDeformationBuffers(numParticles, defGrad, invDefGrad, foamAttr);
 
     resetDamBreak();
 }
@@ -39,6 +41,8 @@ void SPHFluidSolver::resetDamBreak() {
             }
         }
     }
+    std::fill(jApprox.begin(), jApprox.end(), 1.0f);
+    sph_volume::initDeformationBuffers(numParticles, defGrad, invDefGrad, foamAttr);
 }
 
 void SPHFluidSolver::step(float dt, int substeps) {
@@ -135,7 +139,73 @@ void SPHFluidSolver::step(float dt, int substeps) {
                 }
             }
         }
+
+        // 4. Velocity gradient L_i and deformation F_i update
+        for (int i = 0; i < numParticles; ++i) {
+            float xi = positions[i * 3 + 0];
+            float yi = positions[i * 3 + 1];
+            float zi = positions[i * 3 + 2];
+            float vxi = velocities[i * 3 + 0];
+            float vyi = velocities[i * 3 + 1];
+            float vzi = velocities[i * 3 + 2];
+            float L[9] = {};
+
+            for (int j = 0; j < numParticles; ++j) {
+                if (i == j) continue;
+                float dx = xi - positions[j * 3 + 0];
+                float dy = yi - positions[j * 3 + 1];
+                float dz = zi - positions[j * 3 + 2];
+                float r2 = dx * dx + dy * dy + dz * dz;
+                if (r2 < h2 && r2 > 1e-8f) {
+                    float r = std::sqrt(r2);
+                    float hr = h - r;
+                    float gCoeff = (mass / densities[j]) * spikyGradFactor * hr * hr / r;
+                    float gwx = gCoeff * dx;
+                    float gwy = gCoeff * dy;
+                    float gwz = gCoeff * dz;
+
+                    float dvx = velocities[j * 3 + 0] - vxi;
+                    float dvy = velocities[j * 3 + 1] - vyi;
+                    float dvz = velocities[j * 3 + 2] - vzi;
+
+                    L[0] += dvx * gwx; L[1] += dvx * gwy; L[2] += dvx * gwz;
+                    L[3] += dvy * gwx; L[4] += dvy * gwy; L[5] += dvy * gwz;
+                    L[6] += dvz * gwx; L[7] += dvz * gwy; L[8] += dvz * gwz;
+                }
+            }
+            jApprox[i] = restDensity / std::max(densities[i], 1.0f);
+            sph_volume::updateDeformationFromVelGrad(
+                L, subDt, jApprox[i], deformRelaxation,
+                &defGrad[static_cast<size_t>(i) * 9],
+                &invDefGrad[static_cast<size_t>(i) * 9],
+                foamAttr[i]
+            );
+        }
     }
+}
+
+void SPHFluidSolver::computeVolumeGrid(int nx, int ny, int nz, float radiusScale) {
+    const float restVolume = spacing * spacing * spacing;
+    sph_volume::splatParticlesToVolumeGrid(
+        numParticles,
+        positions.data(),
+        velocities.data(),
+        jApprox.data(),
+        nullptr,
+        h,
+        defGrad.data(),
+        invDefGrad.data(),
+        foamAttr.data(),
+        restVolume,
+        boundsHalfX,
+        boundsHalfY,
+        boundsHalfZ,
+        nx,
+        ny,
+        nz,
+        radiusScale,
+        volumeGrid
+    );
 }
 
 void SPHFluidSolver::applyMouseForce(float ox, float oy, float oz,

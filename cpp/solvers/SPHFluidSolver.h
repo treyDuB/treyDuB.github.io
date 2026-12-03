@@ -1,6 +1,7 @@
 #ifndef DEDDB2A5_3686_467F_BB4C_B320274A1430
 #define DEDDB2A5_3686_467F_BB4C_B320274A1430
 #pragma once
+#include "VolumeSplatter.h"
 #include <vector>
 
 class SPHFluidSolver {
@@ -11,6 +12,12 @@ public:
     std::vector<float> forces;      // Packed [fx0, fy0, fz0, ...]
     std::vector<float> densities;
     std::vector<float> pressures;
+    std::vector<float> jApprox;     // restDensity / density_i
+    std::vector<float> defGrad;     // Packed 3x3 deformation gradient F_i
+    std::vector<float> invDefGrad;  // Packed 3x3 inverse deformation gradient F_i^-1
+    std::vector<float> foamAttr;    // Per-particle strain-rate + vorticity magnitude
+    float deformRelaxation = 0.08f;
+    sph_volume::VolumeGrid volumeGrid;
 
     // Sim-defined parameters
     float h = 0.095f;               // Support radius
@@ -34,6 +41,7 @@ public:
     void applyMouseForce(float ox, float oy, float oz,
                          float dx, float dy, float dz,
                          float vx, float vy, float vz);
+    void computeVolumeGrid(int nx, int ny, int nz, float radiusScale);
 };
 
 #endif /* DEDDB2A5_3686_467F_BB4C_B320274A1430 */

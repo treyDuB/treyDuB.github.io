@@ -172,6 +172,8 @@ AdaptiveMLSSPHSolver::AdaptiveMLSSPHSolver() {
     tmpXPrevX.assign(numParticles, 0.0f); tmpXPrevY.assign(numParticles, 0.0f); tmpXPrevZ.assign(numParticles, 0.0f);
     tmpXHatX.assign(numParticles, 0.0f); tmpXHatY.assign(numParticles, 0.0f); tmpXHatZ.assign(numParticles, 0.0f);
     tmpJPrev.assign(numParticles, 1.0f);
+    tmpDefGrad.assign(static_cast<size_t>(numParticles) * 9, 0.0f);
+    sph_volume::initDeformationBuffers(numParticles, defGrad, invDefGrad, foamAttr);
 
     resetDamBreak();
 }
@@ -199,6 +201,8 @@ void AdaptiveMLSSPHSolver::resetDamBreak() {
 
     std::fill(jPrev.begin(), jPrev.end(), 1.0f);
     std::fill(jCurr.begin(), jCurr.end(), 1.0f);
+    std::fill(hAdaptive.begin(), hAdaptive.end(), hbar);
+    sph_volume::initDeformationBuffers(numParticles, defGrad, invDefGrad, foamAttr);
 }
 
 void AdaptiveMLSSPHSolver::buildNeighborGraphAndPrecompute(float dt) {
@@ -250,6 +254,7 @@ void AdaptiveMLSSPHSolver::buildNeighborGraphAndPrecompute(float dt) {
     for (int i = 0; i < numParticles; ++i) {
         tmpJPrev[i] = jPrev[i];
     }
+    std::copy(defGrad.begin(), defGrad.end(), tmpDefGrad.begin());
     for (int newIdx = 0; newIdx < numParticles; ++newIdx) {
         int oldIdx = sortedParticles[newIdx];
         float px = tmpXPrevX[oldIdx];
@@ -261,6 +266,8 @@ void AdaptiveMLSSPHSolver::buildNeighborGraphAndPrecompute(float dt) {
         xHatY[newIdx] = tmpXHatY[oldIdx];
         xHatZ[newIdx] = tmpXHatZ[oldIdx];
         jPrev[newIdx] = tmpJPrev[oldIdx];
+        std::copy_n(&tmpDefGrad[static_cast<size_t>(oldIdx) * 9], 9,
+                    &defGrad[static_cast<size_t>(newIdx) * 9]);
     }
 
     // Pass 1a: Fixed-radius SPH density rho_i^n AND (if adaptive) K-th nearest neighbor radius h_i
@@ -1257,6 +1264,34 @@ void AdaptiveMLSSPHSolver::step(float dt, int substeps) {
             jPrev[i] = std::max(0.2f, jCurr[i]);
         }
 
+        // Compute converged velocity gradient L_i = grad(v_i) from q4Buf (dx_j) and update F_i
+        const Q4* __restrict__ pDx = q4Buf.data();
+        const EdgeD* __restrict__ pED = edgesD.data();
+        for (int i = 0; i < numParticles; ++i) {
+            float dxi = pDx[i].x, dyi = pDx[i].y, dzi = pDx[i].z;
+            float sdx = selfDX[i], sdy = selfDY[i], sdz = selfDZ[i];
+            float L[9] = {
+                dxi * sdx, dxi * sdy, dxi * sdz,
+                dyi * sdx, dyi * sdy, dyi * sdz,
+                dzi * sdx, dzi * sdy, dzi * sdz
+            };
+            int begin = adjOffsets[i];
+            int end = adjOffsets[i + 1];
+            for (int idx = begin; idx < end; ++idx) {
+                const EdgeD& ed = pED[idx];
+                const Q4& dxj = pDx[ed.j];
+                L[0] += dxj.x * ed.dx; L[1] += dxj.x * ed.dy; L[2] += dxj.x * ed.dz;
+                L[3] += dxj.y * ed.dx; L[4] += dxj.y * ed.dy; L[5] += dxj.y * ed.dz;
+                L[6] += dxj.z * ed.dx; L[7] += dxj.z * ed.dy; L[8] += dxj.z * ed.dz;
+            }
+            sph_volume::updateDeformationFromVelGrad(
+                L, subDt, jPrev[i], deformRelaxation,
+                &defGrad[static_cast<size_t>(i) * 9],
+                &invDefGrad[static_cast<size_t>(i) * 9],
+                foamAttr[i]
+            );
+        }
+
         for (int i = 0; i < numParticles; ++i) {
             float px = posX[i], py = posY[i], pz = posZ[i];
             positions[i * 3 + 0] = px;
@@ -1267,6 +1302,29 @@ void AdaptiveMLSSPHSolver::step(float dt, int substeps) {
             velocities[i * 3 + 2] = (pz - xPrevZ[i]) * invDt;
         }
     }
+}
+
+void AdaptiveMLSSPHSolver::computeVolumeGrid(int nx, int ny, int nz, float radiusScale) {
+    sph_volume::splatParticlesToVolumeGrid(
+        numParticles,
+        positions.data(),
+        velocities.data(),
+        jPrev.data(),
+        useAdaptiveRadius ? hAdaptive.data() : nullptr,
+        hbar,
+        defGrad.data(),
+        invDefGrad.data(),
+        foamAttr.data(),
+        restVolume,
+        boundsHalfX,
+        boundsHalfY,
+        boundsHalfZ,
+        nx,
+        ny,
+        nz,
+        radiusScale,
+        volumeGrid
+    );
 }
 
 void AdaptiveMLSSPHSolver::applyMouseForce(float ox, float oy, float oz,

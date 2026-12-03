@@ -170,6 +170,8 @@ ImplicitSPHSolver::ImplicitSPHSolver() {
     tmpXPrevX.assign(numParticles, 0.0f); tmpXPrevY.assign(numParticles, 0.0f); tmpXPrevZ.assign(numParticles, 0.0f);
     tmpXHatX.assign(numParticles, 0.0f); tmpXHatY.assign(numParticles, 0.0f); tmpXHatZ.assign(numParticles, 0.0f);
     tmpJPrev.assign(numParticles, 1.0f);
+    tmpDefGrad.assign(static_cast<size_t>(numParticles) * 9, 0.0f);
+    sph_volume::initDeformationBuffers(numParticles, defGrad, invDefGrad, foamAttr);
 
     resetDamBreak();
 }
@@ -197,6 +199,7 @@ void ImplicitSPHSolver::resetDamBreak() {
 
     std::fill(jPrev.begin(), jPrev.end(), 1.0f);
     std::fill(jCurr.begin(), jCurr.end(), 1.0f);
+    sph_volume::initDeformationBuffers(numParticles, defGrad, invDefGrad, foamAttr);
 }
 
 void ImplicitSPHSolver::buildNeighborGraphAndPrecompute(float dt) {
@@ -249,6 +252,7 @@ void ImplicitSPHSolver::buildNeighborGraphAndPrecompute(float dt) {
     for (int i = 0; i < numParticles; ++i) {
         tmpJPrev[i] = jPrev[i];
     }
+    std::copy(defGrad.begin(), defGrad.end(), tmpDefGrad.begin());
     for (int newIdx = 0; newIdx < numParticles; ++newIdx) {
         int oldIdx = sortedParticles[newIdx];
         float px = tmpXPrevX[oldIdx];
@@ -260,6 +264,8 @@ void ImplicitSPHSolver::buildNeighborGraphAndPrecompute(float dt) {
         xHatY[newIdx] = tmpXHatY[oldIdx];
         xHatZ[newIdx] = tmpXHatZ[oldIdx];
         jPrev[newIdx] = tmpJPrev[oldIdx];
+        std::copy_n(&tmpDefGrad[static_cast<size_t>(oldIdx) * 9], 9,
+                    &defGrad[static_cast<size_t>(newIdx) * 9]);
     }
 
     // Pass 1: Build sorted neighbor CSR list and compute cubic-spline density rho_i^n
@@ -1045,6 +1051,34 @@ void ImplicitSPHSolver::step(float dt, int substeps) {
             jPrev[i] = std::max(0.2f, jCurr[i]);
         }
 
+        // Compute converged velocity gradient L_i = grad(v_i) from q4wBuf (dx_j) and update F_i
+        const Q4W* __restrict__ pDx = q4wBuf.data();
+        const Edge1* __restrict__ pE1 = edges1.data();
+        for (int i = 0; i < numParticles; ++i) {
+            float dxi = pDx[i].x, dyi = pDx[i].y, dzi = pDx[i].z;
+            float sdx = selfDX[i], sdy = selfDY[i], sdz = selfDZ[i];
+            float L[9] = {
+                dxi * sdx, dxi * sdy, dxi * sdz,
+                dyi * sdx, dyi * sdy, dyi * sdz,
+                dzi * sdx, dzi * sdy, dzi * sdz
+            };
+            int begin = adjOffsets[i];
+            int end = adjOffsets[i + 1];
+            for (int idx = begin; idx < end; ++idx) {
+                const Edge1& e1 = pE1[idx];
+                const Q4W& dxj = pDx[e1.j];
+                L[0] += dxj.x * e1.dx; L[1] += dxj.x * e1.dy; L[2] += dxj.x * e1.dz;
+                L[3] += dxj.y * e1.dx; L[4] += dxj.y * e1.dy; L[5] += dxj.y * e1.dz;
+                L[6] += dxj.z * e1.dx; L[7] += dxj.z * e1.dy; L[8] += dxj.z * e1.dz;
+            }
+            sph_volume::updateDeformationFromVelGrad(
+                L, subDt, jPrev[i], deformRelaxation,
+                &defGrad[static_cast<size_t>(i) * 9],
+                &invDefGrad[static_cast<size_t>(i) * 9],
+                foamAttr[i]
+            );
+        }
+
         for (int i = 0; i < numParticles; ++i) {
             float px = posX[i], py = posY[i], pz = posZ[i];
             positions[i * 3 + 0] = px;
@@ -1055,6 +1089,29 @@ void ImplicitSPHSolver::step(float dt, int substeps) {
             velocities[i * 3 + 2] = (pz - xPrevZ[i]) * invDt;
         }
     }
+}
+
+void ImplicitSPHSolver::computeVolumeGrid(int nx, int ny, int nz, float radiusScale) {
+    sph_volume::splatParticlesToVolumeGrid(
+        numParticles,
+        positions.data(),
+        velocities.data(),
+        jPrev.data(),
+        nullptr,
+        hbar,
+        defGrad.data(),
+        invDefGrad.data(),
+        foamAttr.data(),
+        restVolume,
+        boundsHalfX,
+        boundsHalfY,
+        boundsHalfZ,
+        nx,
+        ny,
+        nz,
+        radiusScale,
+        volumeGrid
+    );
 }
 
 void ImplicitSPHSolver::applyMouseForce(float ox, float oy, float oz,
