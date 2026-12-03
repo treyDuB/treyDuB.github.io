@@ -6,6 +6,9 @@ import {
   VOLUMETRIC_QUALITY_PRESETS,
   RAYMARCH_SCALE_PRESETS,
 } from './VolumetricFluidRenderer.js';
+import { initWebGPUContext } from './webgpu/WebGPUContext.js';
+import { WebGPUSimSolver, PARTICLE_PRESETS } from './webgpu/WebGPUSimSolver.js';
+import { WebGPUFluidRenderer } from './webgpu/WebGPUFluidRenderer.js';
 
 function createBackdropFloor() {
   const geo = new THREE.PlaneGeometry(6.0, 6.0);
@@ -75,6 +78,7 @@ async function init() {
 
   const params = {
     engine: ENGINE_OPTIONS.ADAPTIVE_MLS,
+    particlePreset: '1k (10×10×10)',
     renderMode: RENDER_MODES.VOLUMETRIC,
     showBackdrop: true,
     volQuality: 'Medium (64×64×32)',
@@ -99,6 +103,351 @@ async function init() {
     reset: () => {},
   };
 
+  const searchParams = new URLSearchParams(window.location.search);
+  const forceWasm = searchParams.get('backend') === 'wasm';
+  const backendBadge = document.getElementById('backend-badge');
+
+  let webgpuCtx = null;
+  let webgpuCanvas = null;
+
+  if (!forceWasm) {
+    webgpuCanvas = document.createElement('canvas');
+    webgpuCanvas.style.display = 'block';
+    webgpuCanvas.style.width = '100%';
+    webgpuCanvas.style.height = '100%';
+    webgpuCtx = await initWebGPUContext(webgpuCanvas);
+    if (!webgpuCtx) {
+      webgpuCanvas = null;
+    }
+  }
+
+  const camera = new THREE.PerspectiveCamera(
+    50,
+    window.innerWidth / window.innerHeight,
+    0.1,
+    100
+  );
+  camera.position.set(1.2, 0.85, 1.6);
+
+  const getPlainSolverParams = () => ({
+    kNeighbors: params.kNeighbors,
+    stiffness: params.stiffness,
+    viscosity: params.viscosity,
+    gravityY: params.gravityY,
+    deformRelax: params.deformRelax,
+    splatScale: params.splatScale,
+    waveWall: params.waveWall,
+    waveFrequency: params.waveFrequency,
+    waveDistance: params.waveDistance,
+  });
+
+  if (webgpuCtx) {
+    if (backendBadge) backendBadge.textContent = 'WebGPU';
+    await startWebGPUMode(webgpuCtx, webgpuCanvas, camera, params, ENGINE_OPTIONS, RENDER_MODES, getPlainSolverParams);
+  } else {
+    if (backendBadge) backendBadge.textContent = 'WASM · WebGL2';
+    await startWasmFallbackMode(camera, params, ENGINE_OPTIONS, RENDER_MODES, getPlainSolverParams);
+  }
+}
+
+function attachSharedInteractionsAndGUI({
+  domElement,
+  camera,
+  params,
+  ENGINE_OPTIONS,
+  availableEngines,
+  renderModes,
+  allowParticlePresets,
+  onEngineChange,
+  onParticlePresetChange,
+  onRenderModeChange,
+  onBackdropChange,
+  onVolQualityChange,
+  onSplatScaleChange,
+  onSyncSolverParams,
+  onPauseChange,
+  onReset,
+  onMouseForce,
+}) {
+  const controls = new OrbitControls(camera, domElement);
+  controls.enableDamping = true;
+  controls.target.set(0, -0.05, 0);
+  controls.update();
+
+  const gui = new GUI({ title: 'SPH Fluid Simulation' });
+  let kNeighborsController = null;
+  let volumetricFolder = null;
+
+  const updateKNeighborsVisibility = () => {
+    if (!kNeighborsController) return;
+    if (params.engine === ENGINE_OPTIONS.ADAPTIVE_MLS) {
+      kNeighborsController.show();
+    } else {
+      kNeighborsController.hide();
+    }
+  };
+
+  const updateVolumetricFolderVisibility = () => {
+    if (!volumetricFolder) return;
+    if (params.renderMode === 'Volumetric') {
+      volumetricFolder.show();
+    } else {
+      volumetricFolder.hide();
+    }
+  };
+
+  gui
+    .add(params, 'engine', availableEngines)
+    .name('Engine')
+    .onChange((nextEngine) => {
+      onEngineChange(nextEngine);
+      updateKNeighborsVisibility();
+      updateVolumetricFolderVisibility();
+    });
+
+  if (allowParticlePresets) {
+    gui
+      .add(params, 'particlePreset', Object.keys(PARTICLE_PRESETS))
+      .name('Particles')
+      .onChange((presetKey) => {
+        onParticlePresetChange(presetKey);
+      });
+  }
+
+  gui
+    .add(params, 'renderMode', renderModes)
+    .name('Renderer')
+    .onChange(() => {
+      onRenderModeChange();
+      updateVolumetricFolderVisibility();
+    });
+
+  gui
+    .add(params, 'showBackdrop')
+    .name('Show Backdrop')
+    .onChange((visible) => {
+      onBackdropChange(visible);
+    });
+
+  volumetricFolder = gui.addFolder('Volumetric');
+  volumetricFolder
+    .add(params, 'volQuality', Object.keys(VOLUMETRIC_QUALITY_PRESETS))
+    .name('Volume Grid')
+    .onChange(onVolQualityChange);
+  volumetricFolder
+    .add(params, 'raymarchScale', Object.keys(RAYMARCH_SCALE_PRESETS))
+    .name('Raymarch Scale');
+  volumetricFolder.add(params, 'fastNormals').name('6-Tap Normals');
+  volumetricFolder.add(params, 'emptySpaceSkip').name('Empty-Space Skip');
+  volumetricFolder.add(params, 'isoThreshold', 0.2, 0.8, 0.01).name('Iso Threshold');
+  volumetricFolder
+    .add(params, 'splatScale', 0.8, 2.2, 0.05)
+    .name('Splat Scale')
+    .onChange(onSplatScaleChange);
+  volumetricFolder
+    .add(params, 'deformRelax', 0.0, 0.5, 0.01)
+    .name('Deform Relax')
+    .onChange(onSyncSolverParams);
+  volumetricFolder.add(params, 'absorption', 0.2, 4.0, 0.05).name('Absorption');
+  volumetricFolder.add(params, 'foamStrength', 0.0, 3.0, 0.05).name('Foam Strength');
+  volumetricFolder.add(params, 'refraction', 0.0, 0.15, 0.005).name('Refraction');
+  volumetricFolder.close();
+  updateVolumetricFolderVisibility();
+
+  const waveFolder = gui.addFolder('Wave Maker');
+  waveFolder.add(params, 'waveWall').name('Wave Wall').onChange(onSyncSolverParams);
+  waveFolder.add(params, 'waveFrequency', 0.1, 2.5, 0.05).name('Frequency (Hz)').onChange(onSyncSolverParams);
+  waveFolder.add(params, 'waveDistance', 0.02, 0.5, 0.01).name('Distance').onChange(onSyncSolverParams);
+  waveFolder.domElement.style.borderBottom = '1px solid var(--widget-color)';
+  waveFolder.close();
+
+  kNeighborsController = gui
+    .add(params, 'kNeighbors', 6, 32, 1)
+    .name('K Neighbors')
+    .onChange(onSyncSolverParams);
+  kNeighborsController.domElement.style.borderTop = 'none';
+  updateKNeighborsVisibility();
+
+  gui.add(params, 'stiffness', 10000.0, 1500000.0, 10000.0).name('Bulk Modulus (k_I)').onChange(onSyncSolverParams);
+  gui.add(params, 'viscosity', 0.0, 0.002, 0.00005).name('Viscosity (nu)').onChange(onSyncSolverParams);
+  gui.add(params, 'gravityY', -20.0, 5.0, 0.1).name('Gravity Y').onChange(onSyncSolverParams);
+  const substepsController = gui.add(params, 'substeps', 1, 4, 1).name('Substeps');
+  substepsController.domElement.style.borderBottom = '1px solid var(--widget-color)';
+  substepsController.domElement.style.paddingBottom = 'var(--spacing)';
+  gui.add(params, 'paused').name('Pause').onChange(onPauseChange);
+  params.reset = onReset;
+  gui.add(params, 'reset').name('Reset Dam Break');
+
+  // Shift + Drag Raycast Mouse Force Interaction
+  const raycaster = new THREE.Raycaster();
+  const pointerNDC = new THREE.Vector2();
+  const prevNDC = new THREE.Vector2();
+  const camRight = new THREE.Vector3();
+  const camUp = new THREE.Vector3();
+  let isDraggingForce = false;
+
+  const updateNDC = (event, target) => {
+    const rect = domElement.getBoundingClientRect();
+    target.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+    target.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+  };
+
+  domElement.addEventListener('pointerdown', (event) => {
+    if (event.shiftKey) {
+      isDraggingForce = true;
+      controls.enabled = false;
+      updateNDC(event, prevNDC);
+    }
+  });
+
+  domElement.addEventListener('pointermove', (event) => {
+    if (!isDraggingForce) return;
+    updateNDC(event, pointerNDC);
+
+    const dxNdc = pointerNDC.x - prevNDC.x;
+    const dyNdc = pointerNDC.y - prevNDC.y;
+    prevNDC.copy(pointerNDC);
+
+    raycaster.setFromCamera(pointerNDC, camera);
+    const { origin, direction } = raycaster.ray;
+
+    camRight.setFromMatrixColumn(camera.matrixWorld, 0);
+    camUp.setFromMatrixColumn(camera.matrixWorld, 1);
+
+    const forceScale = 25.0;
+    const vx = (camRight.x * dxNdc + camUp.x * dyNdc) * forceScale;
+    const vy = (camRight.y * dxNdc + camUp.y * dyNdc) * forceScale;
+    const vz = (camRight.z * dxNdc + camUp.z * dyNdc) * forceScale;
+
+    onMouseForce([origin.x, origin.y, origin.z, direction.x, direction.y, direction.z, vx, vy, vz]);
+  });
+
+  const endForceDrag = () => {
+    if (isDraggingForce) {
+      isDraggingForce = false;
+      controls.enabled = true;
+    }
+  };
+  window.addEventListener('pointerup', endForceDrag);
+  window.addEventListener('pointercancel', endForceDrag);
+
+  return controls;
+}
+
+function createHudUpdater() {
+  const fpsBadge = document.getElementById('fps-badge');
+  const frameSamples = [];
+  const FPS_WINDOW_MS = 1000;
+  const HUD_UPDATE_MS = 250;
+  let lastHudUpdate = 0;
+
+  return (frameTime, stepMs, isStepping) => {
+    if (frameSamples.length > 0 && frameTime - frameSamples[frameSamples.length - 1].time > 1000) {
+      frameSamples.length = 0;
+    }
+    frameSamples.push({ time: frameTime, stepMs, isStepping });
+    while (frameSamples.length > 2 && frameTime - frameSamples[0].time > FPS_WINDOW_MS) {
+      frameSamples.shift();
+    }
+
+    if (fpsBadge && frameSamples.length >= 2 && frameTime - lastHudUpdate >= HUD_UPDATE_MS) {
+      const spanMs = frameSamples[frameSamples.length - 1].time - frameSamples[0].time;
+      if (spanMs > 0) {
+        const fps = ((frameSamples.length - 1) * 1000) / spanMs;
+        if (isStepping) {
+          let stepSum = 0;
+          let stepCount = 0;
+          for (let i = 0; i < frameSamples.length; i++) {
+            if (frameSamples[i].isStepping) {
+              stepSum += frameSamples[i].stepMs;
+              stepCount++;
+            }
+          }
+          const avgStepMs = stepCount > 0 ? stepSum / stepCount : 0;
+          fpsBadge.textContent = `${fps.toFixed(1)} FPS · ${avgStepMs.toFixed(1)} ms sim`;
+        } else {
+          fpsBadge.textContent = `${fps.toFixed(1)} FPS · paused`;
+        }
+        lastHudUpdate = frameTime;
+      }
+    }
+  };
+}
+
+async function startWebGPUMode(gpuCtx, canvas, camera, params, ENGINE_OPTIONS, RENDER_MODES, getPlainSolverParams) {
+  document.body.appendChild(canvas);
+
+  const setCanvasSize = () => {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.max(1, Math.floor(window.innerWidth * dpr));
+    canvas.height = Math.max(1, Math.floor(window.innerHeight * dpr));
+    return dpr;
+  };
+  const initDpr = setCanvasSize();
+
+  const solver = new WebGPUSimSolver(gpuCtx, { presetKey: params.particlePreset });
+  solver.setEngine(params.engine);
+  solver.setParams(getPlainSolverParams());
+
+  const gpuRenderer = new WebGPUFluidRenderer(gpuCtx, { x: 1.0, y: 1.0, z: 0.5 });
+  gpuRenderer.resize(window.innerWidth, window.innerHeight, initDpr);
+
+  // Expose for headless verification / debugging
+  window.__sphDebug = { backend: 'webgpu', solver, renderer: gpuRenderer, gpuCtx };
+
+  const controls = attachSharedInteractionsAndGUI({
+    domElement: canvas,
+    camera,
+    params,
+    ENGINE_OPTIONS,
+    availableEngines: [ENGINE_OPTIONS.ADAPTIVE_MLS, ENGINE_OPTIONS.FIXED_MLS, ENGINE_OPTIONS.IMPLICIT_SPH],
+    renderModes: [RENDER_MODES.PARTICLES, RENDER_MODES.VOLUMETRIC],
+    allowParticlePresets: true,
+    onEngineChange: (nextEngine) => {
+      solver.setEngine(nextEngine);
+      solver.setParams(getPlainSolverParams());
+    },
+    onParticlePresetChange: (presetKey) => {
+      solver.setParticlePreset(presetKey);
+      solver.setParams(getPlainSolverParams());
+    },
+    onRenderModeChange: () => {},
+    onBackdropChange: () => {},
+    onVolQualityChange: () => {},
+    onSplatScaleChange: () => solver.setParams(getPlainSolverParams()),
+    onSyncSolverParams: () => solver.setParams(getPlainSolverParams()),
+    onPauseChange: () => {},
+    onReset: () => solver.resetDamBreak(),
+    onMouseForce: (args) => solver.applyMouseForce(...args),
+  });
+
+  window.addEventListener('resize', () => {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    const dpr = setCanvasSize();
+    gpuRenderer.resize(window.innerWidth, window.innerHeight, dpr);
+  });
+
+  const updateHud = createHudUpdater();
+
+  function animate() {
+    requestAnimationFrame(animate);
+    const frameTime = performance.now();
+    const isStepping = !params.paused;
+
+    if (isStepping) {
+      solver.step(0.016, params.substeps);
+    }
+
+    controls.update();
+    gpuRenderer.render(camera, solver, params);
+    updateHud(frameTime, solver.lastSimMs, isStepping);
+  }
+
+  animate();
+}
+
+async function startWasmFallbackMode(camera, params, ENGINE_OPTIONS, RENDER_MODES, getPlainSolverParams) {
   const worker = new Worker(new URL('./physicsWorker.js', import.meta.url), { type: 'module' });
   const wasmUrl = new URL('../../shared/physics.wasm', window.location.href).href;
 
@@ -123,16 +472,7 @@ async function init() {
       type: 'init',
       wasmUrl,
       engineType: params.engine,
-      params: {
-        kNeighbors: params.kNeighbors,
-        stiffness: params.stiffness,
-        viscosity: params.viscosity,
-        gravityY: params.gravityY,
-        deformRelax: params.deformRelax,
-        waveWall: params.waveWall,
-        waveFrequency: params.waveFrequency,
-        waveDistance: params.waveDistance,
-      },
+      params: getPlainSolverParams(),
       snapshotReq: buildSnapshotReq(true),
     });
   });
@@ -147,29 +487,14 @@ async function init() {
     console.warn('Volume grid APIs not found in physics.wasm; rebuild WASM with em++ to enable Volumetric mode.');
   }
 
-  // Scene, Camera, Renderer
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x0f1117);
-
-  const camera = new THREE.PerspectiveCamera(
-    50,
-    window.innerWidth / window.innerHeight,
-    0.1,
-    100
-  );
-  camera.position.set(1.2, 0.85, 1.6);
 
   const renderer = new THREE.WebGLRenderer({ antialias: true });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
   renderer.setSize(window.innerWidth, window.innerHeight);
   document.body.appendChild(renderer.domElement);
 
-  const controls = new OrbitControls(camera, renderer.domElement);
-  controls.enableDamping = true;
-  controls.target.set(0, -0.05, 0);
-  controls.update();
-
-  // Lighting
   scene.add(new THREE.AmbientLight(0xffffff, 0.6));
   const keyLight = new THREE.DirectionalLight(0xffffff, 1.2);
   keyLight.position.set(3, 5, 4);
@@ -178,7 +503,6 @@ async function init() {
   fillLight.position.set(-3, -2, -3);
   scene.add(fillLight);
 
-  // Bounding tank wireframe: 1.0 (X) x 1.0 (Y) x 0.5 (Z)
   const boxGeo = new THREE.BoxGeometry(1.0, 1.0, 0.5);
   const edgesGeo = new THREE.EdgesGeometry(boxGeo);
   const tankWireframe = new THREE.LineSegments(
@@ -187,7 +511,6 @@ async function init() {
   );
   scene.add(tankWireframe);
 
-  // Moving right-wall wave piston (oscillates around x = 0.5)
   const wavePiston = new THREE.Group();
   const pistonPlaneGeo = new THREE.PlaneGeometry(0.5, 1.0);
   pistonPlaneGeo.rotateY(Math.PI / 2);
@@ -231,12 +554,10 @@ async function init() {
   wavePiston.visible = false;
   scene.add(wavePiston);
 
-  // Subtle floor grid backdrop (for volumetric refraction contrast)
   const backdropFloor = createBackdropFloor();
   backdropFloor.visible = params.showBackdrop;
   scene.add(backdropFloor);
 
-  // InstancedMesh for fluid particles (single draw call)
   const particleRadius = spacing * 0.5;
   const particleGeo = new THREE.SphereGeometry(particleRadius, 12, 10);
   const particleMat = new THREE.MeshStandardMaterial({
@@ -253,7 +574,6 @@ async function init() {
   }
   scene.add(particleMesh);
 
-  // GPU Volumetric Fluid Renderer (WebGL2 Instanced Splatting + 4x4x4 Occupancy + Hybrid Raymarch)
   const volumetricRenderer = new VolumetricFluidRenderer(
     renderer,
     scene,
@@ -261,7 +581,6 @@ async function init() {
     PARTICLE_COUNT
   );
 
-  // Pipelined CPU/GPU Worker State
   let latestFrame = readyMsg.snapshot;
   let lastStepMs = 0;
   let workerBusy = false;
@@ -301,200 +620,67 @@ async function init() {
     }
   };
 
-  params.reset = () => {
-    worker.postMessage({
-      type: 'reset',
-      snapshotReq: buildSnapshotReq(canUseGpuSplat()),
-    });
-  };
-
-  const getPlainSolverParams = () => ({
-    kNeighbors: params.kNeighbors,
-    stiffness: params.stiffness,
-    viscosity: params.viscosity,
-    gravityY: params.gravityY,
-    deformRelax: params.deformRelax,
-    waveWall: params.waveWall,
-    waveFrequency: params.waveFrequency,
-    waveDistance: params.waveDistance,
-  });
-
-  const syncSolverParams = () => {
-    worker.postMessage({ type: 'setParams', params: getPlainSolverParams() });
-  };
-
-  const gui = new GUI({ title: 'SPH Fluid Simulation' });
-  let kNeighborsController = null;
-  let volumetricFolder = null;
-
-  const updateKNeighborsVisibility = () => {
-    if (!kNeighborsController) return;
-    if (params.engine === ENGINE_OPTIONS.ADAPTIVE_MLS) {
-      kNeighborsController.show();
-    } else {
-      kNeighborsController.hide();
-    }
-  };
-
   const updateRendererVisibility = () => {
     const isVolumetric = params.renderMode === RENDER_MODES.VOLUMETRIC && hasVolumetricWasm;
     particleMesh.visible = !isVolumetric;
     volumetricRenderer.setVisible(isVolumetric);
-    if (volumetricFolder) {
-      if (isVolumetric) {
-        volumetricFolder.show();
-      } else {
-        volumetricFolder.hide();
-      }
-    }
   };
+  updateRendererVisibility();
 
   const availableEngines = hasAdaptiveMLS
     ? [ENGINE_OPTIONS.ADAPTIVE_MLS, ENGINE_OPTIONS.FIXED_MLS, ENGINE_OPTIONS.IMPLICIT_SPH]
     : [ENGINE_OPTIONS.IMPLICIT_SPH];
+  const renderModes = hasVolumetricWasm
+    ? [RENDER_MODES.PARTICLES, RENDER_MODES.VOLUMETRIC]
+    : [RENDER_MODES.PARTICLES];
 
-  gui
-    .add(params, 'engine', availableEngines)
-    .name('Engine')
-    .onChange((nextEngine) => {
+  const controls = attachSharedInteractionsAndGUI({
+    domElement: renderer.domElement,
+    camera,
+    params,
+    ENGINE_OPTIONS,
+    availableEngines,
+    renderModes,
+    allowParticlePresets: false,
+    onEngineChange: (nextEngine) => {
       worker.postMessage({
         type: 'setEngine',
         engineType: nextEngine,
         params: getPlainSolverParams(),
         snapshotReq: buildSnapshotReq(canUseGpuSplat()),
       });
-      updateKNeighborsVisibility();
       updateRendererVisibility();
-    });
-
-  const renderModes = hasVolumetricWasm
-    ? [RENDER_MODES.PARTICLES, RENDER_MODES.VOLUMETRIC]
-    : [RENDER_MODES.PARTICLES];
-
-  gui
-    .add(params, 'renderMode', renderModes)
-    .name('Renderer')
-    .onChange(() => {
+    },
+    onParticlePresetChange: () => {},
+    onRenderModeChange: () => {
       updateRendererVisibility();
       requestSnapshot();
-    });
-
-  gui
-    .add(params, 'showBackdrop')
-    .name('Show Backdrop')
-    .onChange((visible) => {
+    },
+    onBackdropChange: (visible) => {
       backdropFloor.visible = visible;
-    });
-
-  volumetricFolder = gui.addFolder('Volumetric');
-  volumetricFolder
-    .add(params, 'volQuality', Object.keys(VOLUMETRIC_QUALITY_PRESETS))
-    .name('Volume Grid')
-    .onChange(() => {
+    },
+    onVolQualityChange: () => {
       if (params.paused) requestSnapshot();
-    });
-  volumetricFolder
-    .add(params, 'raymarchScale', Object.keys(RAYMARCH_SCALE_PRESETS))
-    .name('Raymarch Scale');
-  volumetricFolder.add(params, 'fastNormals').name('6-Tap Normals');
-  volumetricFolder.add(params, 'emptySpaceSkip').name('Empty-Space Skip');
-  volumetricFolder.add(params, 'isoThreshold', 0.2, 0.8, 0.01).name('Iso Threshold');
-  volumetricFolder
-    .add(params, 'splatScale', 0.8, 2.2, 0.05)
-    .name('Splat Scale')
-    .onChange(() => {
+    },
+    onSplatScaleChange: () => {
       if (params.paused) requestSnapshot();
-    });
-  volumetricFolder
-    .add(params, 'deformRelax', 0.0, 0.5, 0.01)
-    .name('Deform Relax')
-    .onChange(syncSolverParams);
-  volumetricFolder.add(params, 'absorption', 0.2, 4.0, 0.05).name('Absorption');
-  volumetricFolder.add(params, 'foamStrength', 0.0, 3.0, 0.05).name('Foam Strength');
-  volumetricFolder.add(params, 'refraction', 0.0, 0.15, 0.005).name('Refraction');
-  volumetricFolder.close();
-  updateRendererVisibility();
-
-  const waveFolder = gui.addFolder('Wave Maker');
-  waveFolder.add(params, 'waveWall').name('Wave Wall').onChange(syncSolverParams);
-  waveFolder.add(params, 'waveFrequency', 0.1, 2.5, 0.05).name('Frequency (Hz)').onChange(syncSolverParams);
-  waveFolder.add(params, 'waveDistance', 0.02, 0.5, 0.01).name('Distance').onChange(syncSolverParams);
-  waveFolder.domElement.style.borderBottom = '1px solid var(--widget-color)';
-  waveFolder.close();
-
-  kNeighborsController = gui
-    .add(params, 'kNeighbors', 6, 32, 1)
-    .name('K Neighbors')
-    .onChange(syncSolverParams);
-  kNeighborsController.domElement.style.borderTop = 'none';
-  updateKNeighborsVisibility();
-
-  gui.add(params, 'stiffness', 10000.0, 1500000.0, 10000.0).name('Bulk Modulus (k_I)').onChange(syncSolverParams);
-  gui.add(params, 'viscosity', 0.0, 0.002, 0.00005).name('Viscosity (nu)').onChange(syncSolverParams);
-  gui.add(params, 'gravityY', -20.0, 5.0, 0.1).name('Gravity Y').onChange(syncSolverParams);
-  const substepsController = gui.add(params, 'substeps', 1, 4, 1).name('Substeps');
-  substepsController.domElement.style.borderBottom = '1px solid var(--widget-color)';
-  substepsController.domElement.style.paddingBottom = 'var(--spacing)';
-  gui.add(params, 'paused').name('Pause').onChange((isPaused) => {
-    if (!isPaused) requestNextStep();
+    },
+    onSyncSolverParams: () => {
+      worker.postMessage({ type: 'setParams', params: getPlainSolverParams() });
+    },
+    onPauseChange: (isPaused) => {
+      if (!isPaused) requestNextStep();
+    },
+    onReset: () => {
+      worker.postMessage({
+        type: 'reset',
+        snapshotReq: buildSnapshotReq(canUseGpuSplat()),
+      });
+    },
+    onMouseForce: (args) => {
+      worker.postMessage({ type: 'mouseForce', args });
+    },
   });
-  gui.add(params, 'reset').name('Reset Dam Break');
-
-  // Shift + Drag Raycast Mouse Force Interaction
-  const raycaster = new THREE.Raycaster();
-  const pointerNDC = new THREE.Vector2();
-  const prevNDC = new THREE.Vector2();
-  const camRight = new THREE.Vector3();
-  const camUp = new THREE.Vector3();
-  let isDraggingForce = false;
-
-  const updateNDC = (event, target) => {
-    const rect = renderer.domElement.getBoundingClientRect();
-    target.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
-    target.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
-  };
-
-  renderer.domElement.addEventListener('pointerdown', (event) => {
-    if (event.shiftKey) {
-      isDraggingForce = true;
-      controls.enabled = false;
-      updateNDC(event, prevNDC);
-    }
-  });
-
-  renderer.domElement.addEventListener('pointermove', (event) => {
-    if (!isDraggingForce) return;
-    updateNDC(event, pointerNDC);
-
-    const dxNdc = pointerNDC.x - prevNDC.x;
-    const dyNdc = pointerNDC.y - prevNDC.y;
-    prevNDC.copy(pointerNDC);
-
-    raycaster.setFromCamera(pointerNDC, camera);
-    const { origin, direction } = raycaster.ray;
-
-    camRight.setFromMatrixColumn(camera.matrixWorld, 0);
-    camUp.setFromMatrixColumn(camera.matrixWorld, 1);
-
-    const forceScale = 25.0;
-    const vx = (camRight.x * dxNdc + camUp.x * dyNdc) * forceScale;
-    const vy = (camRight.y * dxNdc + camUp.y * dyNdc) * forceScale;
-    const vz = (camRight.z * dxNdc + camUp.z * dyNdc) * forceScale;
-
-    worker.postMessage({
-      type: 'mouseForce',
-      args: [origin.x, origin.y, origin.z, direction.x, direction.y, direction.z, vx, vy, vz],
-    });
-  });
-
-  const endForceDrag = () => {
-    if (isDraggingForce) {
-      isDraggingForce = false;
-      controls.enabled = true;
-    }
-  };
-  window.addEventListener('pointerup', endForceDrag);
-  window.addEventListener('pointercancel', endForceDrag);
 
   window.addEventListener('resize', () => {
     camera.aspect = window.innerWidth / window.innerHeight;
@@ -503,12 +689,7 @@ async function init() {
     volumetricRenderer.resize(window.innerWidth, window.innerHeight, renderer.getPixelRatio());
   });
 
-  // Render & Simulation Loop with ~1s sliding-window FPS + worker sim timer
-  const fpsBadge = document.getElementById('fps-badge');
-  const frameSamples = [];
-  const FPS_WINDOW_MS = 1000;
-  const HUD_UPDATE_MS = 250;
-  let lastHudUpdate = 0;
+  const updateHud = createHudUpdater();
 
   if (!params.paused) {
     requestNextStep();
@@ -516,12 +697,7 @@ async function init() {
 
   function animate() {
     requestAnimationFrame(animate);
-
     const frameTime = performance.now();
-    if (frameSamples.length > 0 && frameTime - frameSamples[frameSamples.length - 1].time > 1000) {
-      frameSamples.length = 0;
-    }
-
     const isStepping = !params.paused;
     if (isStepping && !workerBusy) {
       requestNextStep();
@@ -558,32 +734,7 @@ async function init() {
       renderer.render(scene, camera);
     }
 
-    frameSamples.push({ time: frameTime, stepMs: lastStepMs, isStepping });
-    while (frameSamples.length > 2 && frameTime - frameSamples[0].time > FPS_WINDOW_MS) {
-      frameSamples.shift();
-    }
-
-    if (fpsBadge && frameSamples.length >= 2 && frameTime - lastHudUpdate >= HUD_UPDATE_MS) {
-      const spanMs = frameSamples[frameSamples.length - 1].time - frameSamples[0].time;
-      if (spanMs > 0) {
-        const fps = ((frameSamples.length - 1) * 1000) / spanMs;
-        if (isStepping) {
-          let stepSum = 0;
-          let stepCount = 0;
-          for (let i = 0; i < frameSamples.length; i++) {
-            if (frameSamples[i].isStepping) {
-              stepSum += frameSamples[i].stepMs;
-              stepCount++;
-            }
-          }
-          const avgStepMs = stepCount > 0 ? stepSum / stepCount : 0;
-          fpsBadge.textContent = `${fps.toFixed(1)} FPS · ${avgStepMs.toFixed(1)} ms sim`;
-        } else {
-          fpsBadge.textContent = `${fps.toFixed(1)} FPS · paused`;
-        }
-        lastHudUpdate = frameTime;
-      }
-    }
+    updateHud(frameTime, lastStepMs, isStepping);
   }
 
   animate();
