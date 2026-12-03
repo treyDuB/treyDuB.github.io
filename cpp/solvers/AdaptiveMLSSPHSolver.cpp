@@ -7,32 +7,6 @@
 namespace {
 constexpr float kPi = 3.14159265359f;
 
-inline float wallKernelFraction1D(float d, float h) {
-    if (d >= h) return 0.0f;
-    if (d <= 0.0f) return 0.5f;
-    float s = d / h;
-    if (s <= 0.5f) {
-        float s2 = s * s;
-        float s3 = s2 * s;
-        float s5 = s3 * s2;
-        float s6 = s5 * s;
-        return 0.5f - 1.4f * s + (8.0f / 3.0f) * s3 - 4.8f * s5 + 3.2f * s6;
-    }
-    float t = 1.0f - s;
-    float t5 = t * t * t * t * t;
-    return 1.6f * t5 - (16.0f / 15.0f) * (t5 * t);
-}
-
-inline float computeAnalyticalWallDensity(float px, float py, float pz,
-                                          float bx, float by, float bz,
-                                          float h, float restDensity) {
-    float fx = std::min(1.0f, wallKernelFraction1D(px + bx, h) + wallKernelFraction1D(bx - px, h));
-    float fy = std::min(1.0f, wallKernelFraction1D(py + by, h) + wallKernelFraction1D(by - py, h));
-    float fz = std::min(1.0f, wallKernelFraction1D(pz + bz, h) + wallKernelFraction1D(bz - pz, h));
-    float wallFrac = 1.0f - (1.0f - fx) * (1.0f - fy) * (1.0f - fz);
-    return restDensity * wallFrac;
-}
-
 bool invert4x4(const double in[4][4], double out[4][4], double pivotTol = 1e-4) {
     double a[4][4];
     for (int r = 0; r < 4; ++r) {
@@ -81,54 +55,6 @@ bool invert4x4(const double in[4][4], double out[4][4], double pivotTol = 1e-4) 
     }
 
     return true;
-}
-
-inline float evalWallBarrierAxis(float x, float bound, float wallDHat, float wallKappa,
-                                 float& gradOut, bool computeGrad, bool& outOfBounds) {
-    float e = 0.0f;
-    float dLow = x + bound;
-    if (dLow <= 0.0f) {
-        outOfBounds = true;
-        return 0.0f;
-    }
-    if (dLow < wallDHat) {
-        float u = dLow - wallDHat;
-        float logRatio = std::log(dLow / wallDHat);
-        e += -wallKappa * u * u * logRatio;
-        if (computeGrad) {
-            gradOut += -wallKappa * (2.0f * u * logRatio + (u * u) / dLow);
-        }
-    }
-
-    float dHigh = bound - x;
-    if (dHigh <= 0.0f) {
-        outOfBounds = true;
-        return 0.0f;
-    }
-    if (dHigh < wallDHat) {
-        float u = dHigh - wallDHat;
-        float logRatio = std::log(dHigh / wallDHat);
-        e += -wallKappa * u * u * logRatio;
-        if (computeGrad) {
-            gradOut -= -wallKappa * (2.0f * u * logRatio + (u * u) / dHigh);
-        }
-    }
-    return e;
-}
-
-inline float evalWallDiagAxis(float x, float bound, float wallDHat, float wallKappa) {
-    float d = 0.0f;
-    float dLow = x + bound;
-    if (dLow > 0.0f && dLow < wallDHat) {
-        float u = wallDHat - dLow;
-        d += wallKappa * (-2.0f * std::log(dLow / wallDHat) + (u * (wallDHat + 3.0f * dLow)) / (dLow * dLow));
-    }
-    float dHigh = bound - x;
-    if (dHigh > 0.0f && dHigh < wallDHat) {
-        float u = wallDHat - dHigh;
-        d += wallKappa * (-2.0f * std::log(dHigh / wallDHat) + (u * (wallDHat + 3.0f * dHigh)) / (dHigh * dHigh));
-    }
-    return d;
 }
 } // namespace
 
@@ -203,6 +129,7 @@ void AdaptiveMLSSPHSolver::resetDamBreak() {
     std::fill(jCurr.begin(), jCurr.end(), 1.0f);
     std::fill(hAdaptive.begin(), hAdaptive.end(), hbar);
     sph_volume::initDeformationBuffers(numParticles, defGrad, invDefGrad, foamAttr);
+    waveWall.reset(boundsHalfX);
 }
 
 void AdaptiveMLSSPHSolver::buildNeighborGraphAndPrecompute(float dt) {
@@ -215,8 +142,9 @@ void AdaptiveMLSSPHSolver::buildNeighborGraphAndPrecompute(float dt) {
     const float invHRho = 1.0f / hRho;
     const float sigma3Rho = 8.0f / (kPi * hRho * hRho * hRho);
 
+    const float maxBoundX = std::max(boundsHalfX, waveWall.getVolumeMaxX(boundsHalfX));
     const float invCell = 1.0f / searchRadius;
-    const int gx = std::max(1, static_cast<int>(std::ceil(2.0f * boundsHalfX * invCell)));
+    const int gx = std::max(1, static_cast<int>(std::ceil((maxBoundX + boundsHalfX) * invCell)));
     const int gy = std::max(1, static_cast<int>(std::ceil(2.0f * boundsHalfY * invCell)));
     const int gz = std::max(1, static_cast<int>(std::ceil(2.0f * boundsHalfZ * invCell)));
     const int totalCells = gx * gy * gz;
@@ -361,7 +289,9 @@ void AdaptiveMLSSPHSolver::buildNeighborGraphAndPrecompute(float dt) {
             adjOffsets[i + 1] = realEnd;
         }
 
-        rho += computeAnalyticalWallDensity(xi, yi, zi, boundsHalfX, boundsHalfY, boundsHalfZ, hRho, restDensity);
+        rho += sph_wall::computeAnalyticalWallDensity(
+            xi, yi, zi, -boundsHalfX, waveWall.rightBoundX, boundsHalfY, boundsHalfZ, hRho, restDensity
+        );
         densities[i] = std::max(rho, restDensity);
     }
 
@@ -702,11 +632,11 @@ float AdaptiveMLSSPHSolver::evaluateEnergyAndGrad(float dt, bool computeGrad,
         float gz = computeGrad ? mass * dHz : 0.0f;
 
         bool oob = false;
-        energy += evalWallBarrierAxis(xi, boundsHalfX, wallDHat, wallKappa, gx, computeGrad, oob);
+        energy += sph_wall::evalWallBarrierAxis(xi, -boundsHalfX, waveWall.rightBoundX, wallDHat, wallKappa, gx, computeGrad, oob);
         if (oob) return std::numeric_limits<float>::infinity();
-        energy += evalWallBarrierAxis(yi, boundsHalfY, wallDHat, wallKappa, gy, computeGrad, oob);
+        energy += sph_wall::evalWallBarrierAxis(yi, -boundsHalfY, boundsHalfY, wallDHat, wallKappa, gy, computeGrad, oob);
         if (oob) return std::numeric_limits<float>::infinity();
-        energy += evalWallBarrierAxis(zi, boundsHalfZ, wallDHat, wallKappa, gz, computeGrad, oob);
+        energy += sph_wall::evalWallBarrierAxis(zi, -boundsHalfZ, boundsHalfZ, wallDHat, wallKappa, gz, computeGrad, oob);
         if (oob) return std::numeric_limits<float>::infinity();
 
         if (computeGrad) {
@@ -1074,9 +1004,9 @@ int AdaptiveMLSSPHSolver::solvePCG(float dt) {
 
     for (int i = 0; i < numParticles; ++i) {
         float pxi = posX[i], pyi = posY[i], pzi = posZ[i];
-        float wx = evalWallDiagAxis(pxi, boundsHalfX, wallDHat, wallKappa);
-        float wy = evalWallDiagAxis(pyi, boundsHalfY, wallDHat, wallKappa);
-        float wz = evalWallDiagAxis(pzi, boundsHalfZ, wallDHat, wallKappa);
+        float wx = sph_wall::evalWallDiagAxis(pxi, -boundsHalfX, waveWall.rightBoundX, wallDHat, wallKappa);
+        float wy = sph_wall::evalWallDiagAxis(pyi, -boundsHalfY, boundsHalfY, wallDHat, wallKappa);
+        float wz = sph_wall::evalWallDiagAxis(pzi, -boundsHalfZ, boundsHalfZ, wallDHat, wallKappa);
 
         wallMassDiagX[i] = mass + wx;
         wallMassDiagY[i] = mass + wy;
@@ -1182,8 +1112,12 @@ void AdaptiveMLSSPHSolver::step(float dt, int substeps) {
     const float invDt = 1.0f / subDt;
 
     for (int s = 0; s < std::max(1, substeps); ++s) {
+        const float prevRightX = waveWall.rightBoundX;
+        waveWall.advance(subDt, boundsHalfX);
+        const float clampMaxPrevX = std::max(prevRightX, waveWall.rightBoundX) - margin;
+
         for (int i = 0; i < numParticles; ++i) {
-            float px = std::clamp(positions[i * 3 + 0], -boundsHalfX + margin, boundsHalfX - margin);
+            float px = std::clamp(positions[i * 3 + 0], -boundsHalfX + margin, clampMaxPrevX);
             float py = std::clamp(positions[i * 3 + 1], -boundsHalfY + margin, boundsHalfY - margin);
             float pz = std::clamp(positions[i * 3 + 2], -boundsHalfZ + margin, boundsHalfZ - margin);
 
@@ -1198,6 +1132,14 @@ void AdaptiveMLSSPHSolver::step(float dt, int substeps) {
 
         buildNeighborGraphAndPrecompute(subDt);
 
+        // Keep initial Newton guess strictly inside moving right wall for finite log-barrier
+        const float newtonMaxX = waveWall.rightBoundX - std::min(0.002f, 0.25f * wallDHat);
+        for (int i = 0; i < numParticles; ++i) {
+            if (posX[i] > newtonMaxX) {
+                posX[i] = newtonMaxX;
+            }
+        }
+
         for (int it = 0; it < maxNewtonIters; ++it) {
             float e0 = evaluateEnergyAndGrad(subDt, true, posX, posY, posZ);
             solvePCG(subDt);
@@ -1206,20 +1148,6 @@ void AdaptiveMLSSPHSolver::step(float dt, int substeps) {
             float alphaMax = 1.0f;
             float maxStepInf = 0.0f;
 
-            auto checkWallStep = [&](float pos, float bound, float pk) {
-                if (pk < 0.0f) {
-                    float dLow = pos + bound;
-                    if (dLow + pk <= 0.1f * dLow) {
-                        alphaMax = std::min(alphaMax, 0.9f * dLow / (-pk));
-                    }
-                } else if (pk > 0.0f) {
-                    float dHigh = bound - pos;
-                    if (dHigh - pk <= 0.1f * dHigh) {
-                        alphaMax = std::min(alphaMax, 0.9f * dHigh / pk);
-                    }
-                }
-            };
-
             for (int i = 0; i < numParticles; ++i) {
                 float pkx = stepDirX[i], pky = stepDirY[i], pkz = stepDirZ[i];
                 gDotP += static_cast<double>(gradX[i]) * pkx
@@ -1227,9 +1155,9 @@ void AdaptiveMLSSPHSolver::step(float dt, int substeps) {
                        + static_cast<double>(gradZ[i]) * pkz;
                 maxStepInf = std::max(maxStepInf, std::max(std::abs(pkx), std::max(std::abs(pky), std::abs(pkz))));
 
-                checkWallStep(posX[i], boundsHalfX, pkx);
-                checkWallStep(posY[i], boundsHalfY, pky);
-                checkWallStep(posZ[i], boundsHalfZ, pkz);
+                sph_wall::checkWallStepAsym(posX[i], -boundsHalfX, waveWall.rightBoundX, pkx, alphaMax);
+                sph_wall::checkWallStepAsym(posY[i], -boundsHalfY, boundsHalfY, pky, alphaMax);
+                sph_wall::checkWallStepAsym(posZ[i], -boundsHalfZ, boundsHalfZ, pkz, alphaMax);
             }
 
             if (maxStepInf / subDt <= eps || gDotP >= 0.0) {
@@ -1316,7 +1244,8 @@ void AdaptiveMLSSPHSolver::computeVolumeGrid(int nx, int ny, int nz, float radiu
         invDefGrad.data(),
         foamAttr.data(),
         restVolume,
-        boundsHalfX,
+        -boundsHalfX,
+        waveWall.getVolumeMaxX(boundsHalfX),
         boundsHalfY,
         boundsHalfZ,
         nx,

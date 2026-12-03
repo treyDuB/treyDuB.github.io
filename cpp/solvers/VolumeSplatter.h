@@ -295,7 +295,8 @@ inline void splatParticlesToVolumeGrid(int numParticles,
                                        const float* invDefGrad,
                                        const float* foamAttr,
                                        float restVolume,
-                                       float boundsHalfX,
+                                       float boundsMinX,
+                                       float boundsMaxX,
                                        float boundsHalfY,
                                        float boundsHalfZ,
                                        int nx,
@@ -310,11 +311,11 @@ inline void splatParticlesToVolumeGrid(int numParticles,
     std::fill(grid.accumB.begin(), grid.accumB.begin() + totalVoxels, 0.0f);
     std::fill(grid.accumA.begin(), grid.accumA.begin() + totalVoxels, 0.0f);
 
-    const float minX = -boundsHalfX;
+    const float minX = boundsMinX;
     const float minY = -boundsHalfY;
     const float minZ = -boundsHalfZ;
 
-    const float dxGrid = (2.0f * boundsHalfX) / static_cast<float>(nx);
+    const float dxGrid = (boundsMaxX - boundsMinX) / static_cast<float>(nx);
     const float dyGrid = (2.0f * boundsHalfY) / static_cast<float>(ny);
     const float dzGrid = (2.0f * boundsHalfZ) / static_cast<float>(nz);
     const float invDx = 1.0f / dxGrid;

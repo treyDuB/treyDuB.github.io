@@ -1,5 +1,6 @@
 #pragma once
 #include "VolumeSplatter.h"
+#include "WaveWallUtils.h"
 #include <vector>
 
 class AdaptiveMLSSPHSolver {
@@ -15,6 +16,7 @@ public:
     std::vector<float> foamAttr;    // Per-particle strain-rate + vorticity magnitude
     float deformRelaxation = 0.08f; // Viscoplastic relaxation rate toward isotropic J^(1/3)*I
     sph_volume::VolumeGrid volumeGrid;
+    sph_wall::WaveWallState waveWall;
 
     // Adaptive K-NN & MLS parameters
     bool useAdaptiveRadius = true;  // True: adaptive K-NN h_i; False: fixed radius hbar
@@ -55,6 +57,11 @@ public:
                          float dx, float dy, float dz,
                          float vx, float vy, float vz);
     void computeVolumeGrid(int nx, int ny, int nz, float radiusScale);
+    void setWaveWall(bool enabled, float frequency, float distance) {
+        waveWall.setParams(enabled, frequency, distance);
+    }
+    float getRightWallX() const { return waveWall.rightBoundX; }
+    float getVolumeMaxX() const { return waveWall.getVolumeMaxX(boundsHalfX); }
 
 private:
     struct NeighborCand {

@@ -122,6 +122,9 @@ async function init() {
     absorption: 1.0,
     foamStrength: 1.0,
     refraction: 0.045,
+    waveWall: false,
+    waveFrequency: 1.0,
+    waveDistance: 0.4,
     kNeighbors: 12,
     stiffness: 300000.0,
     viscosity: 0.0001,
@@ -173,6 +176,51 @@ async function init() {
   );
   scene.add(tankWireframe);
 
+  // Moving right-wall wave piston (oscillates around x = 0.5)
+  const wavePiston = new THREE.Group();
+  const pistonPlaneGeo = new THREE.PlaneGeometry(0.5, 1.0);
+  pistonPlaneGeo.rotateY(Math.PI / 2);
+  wavePiston.add(
+    new THREE.Mesh(
+      pistonPlaneGeo,
+      new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0.12,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      })
+    )
+  );
+  wavePiston.add(
+    new THREE.LineSegments(
+      new THREE.EdgesGeometry(pistonPlaneGeo),
+      new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.85 })
+    )
+  );
+  // 4 horizontal blue corner rails linking the moving wall corners to x = 0.5
+  const guideGeo = new THREE.BufferGeometry();
+  guideGeo.setAttribute(
+    'position',
+    new THREE.Float32BufferAttribute(
+      [
+        0,  0.5,  0.25,  1,  0.5,  0.25,
+        0,  0.5, -0.25,  1,  0.5, -0.25,
+        0, -0.5,  0.25,  1, -0.5,  0.25,
+        0, -0.5, -0.25,  1, -0.5, -0.25,
+      ],
+      3
+    )
+  );
+  const waveGuideLines = new THREE.LineSegments(
+    guideGeo,
+    new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.85 })
+  );
+  wavePiston.add(waveGuideLines);
+  wavePiston.position.x = 0.5;
+  wavePiston.visible = false;
+  scene.add(wavePiston);
+
   // Subtle floor grid backdrop (for volumetric refraction contrast)
   const backdropFloor = createBackdropFloor();
   backdropFloor.visible = params.showBackdrop;
@@ -212,6 +260,9 @@ async function init() {
     }
     if (typeof engine.setDeformParams === 'function') {
       engine.setDeformParams(params.deformRelax);
+    }
+    if (typeof engine.setWaveWall === 'function') {
+      engine.setWaveWall(params.waveWall, params.waveFrequency, params.waveDistance);
     }
   };
   syncSolverParams();
@@ -292,10 +343,18 @@ async function init() {
   volumetricFolder.close();
   updateRendererVisibility();
 
+  const waveFolder = gui.addFolder('Wave Maker');
+  waveFolder.add(params, 'waveWall').name('Wave Wall').onChange(syncSolverParams);
+  waveFolder.add(params, 'waveFrequency', 0.1, 2.5, 0.05).name('Frequency (Hz)').onChange(syncSolverParams);
+  waveFolder.add(params, 'waveDistance', 0.02, 0.5, 0.01).name('Distance').onChange(syncSolverParams);
+  waveFolder.domElement.style.borderBottom = '1px solid var(--widget-color)';
+  waveFolder.close();
+
   kNeighborsController = gui
     .add(params, 'kNeighbors', 6, 32, 1)
     .name('K Neighbors')
     .onChange(syncSolverParams);
+  kNeighborsController.domElement.style.borderTop = 'none';
   updateKNeighborsVisibility();
 
   gui.add(params, 'stiffness', 10000.0, 1500000.0, 10000.0).name('Bulk Modulus (k_I)').onChange(syncSolverParams);
@@ -401,6 +460,11 @@ async function init() {
     }
 
     controls.update();
+
+    const rightWallX = typeof engine.getRightWallX === 'function' ? engine.getRightWallX() : 0.5;
+    wavePiston.position.x = rightWallX;
+    waveGuideLines.scale.x = 0.5 - rightWallX;
+    wavePiston.visible = params.waveWall || Math.abs(rightWallX - 0.5) > 1e-4;
 
     const useVolumetric =
       params.renderMode === RENDER_MODES.VOLUMETRIC && typeof engine.updateVolumeGrid === 'function';

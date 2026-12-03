@@ -36,6 +36,7 @@ uniform vec2 uResolution;
 uniform vec3 uTexSize;
 uniform vec3 uBoxMin;
 uniform vec3 uBoxMax;
+uniform float uClipMaxX;
 uniform mat4 uViewMatrix;
 
 uniform int uShadingMode;
@@ -147,8 +148,9 @@ void main() {
   vec3 safeDir = mix(rayDir, vec3(1e-6), lessThan(abs(rayDir), vec3(1e-6)));
   vec3 invDir = 1.0 / safeDir;
 
+  vec3 clipMax = vec3(uClipMaxX, uBoxMax.y, uBoxMax.z);
   vec3 t0 = (uBoxMin - rayOrigin) * invDir;
-  vec3 t1 = (uBoxMax - rayOrigin) * invDir;
+  vec3 t1 = (clipMax - rayOrigin) * invDir;
   vec3 tMinV = min(t0, t1);
   vec3 tMaxV = max(t0, t1);
 
@@ -343,6 +345,7 @@ export class VolumetricFluidRenderer {
       uTexSize: { value: new THREE.Vector3(...this.gridDims) },
       uBoxMin: { value: new THREE.Vector3(-bounds.x * 0.5, -bounds.y * 0.5, -bounds.z * 0.5) },
       uBoxMax: { value: new THREE.Vector3(bounds.x * 0.5, bounds.y * 0.5, bounds.z * 0.5) },
+      uClipMaxX: { value: bounds.x * 0.5 },
       uViewMatrix: { value: new THREE.Matrix4() },
       uShadingMode: { value: 0 },
       uIsoLevel: { value: 0.42 },
@@ -421,6 +424,14 @@ export class VolumetricFluidRenderer {
   render(camera, engine, params) {
     const dims = VOLUMETRIC_QUALITY_PRESETS[params.volQuality] || [64, 64, 32];
     this.setGridDimensions(dims[0], dims[1], dims[2]);
+
+    const minX = -this.bounds.x * 0.5;
+    const domainMaxX = typeof engine.getVolumeMaxX === 'function' ? engine.getVolumeMaxX() : this.bounds.x * 0.5;
+    const rightWallX = typeof engine.getRightWallX === 'function' ? engine.getRightWallX() : this.bounds.x * 0.5;
+    this.uniforms.uBoxMax.value.x = domainMaxX;
+    this.uniforms.uClipMaxX.value = rightWallX;
+    this.mesh.scale.x = (domainMaxX - minX) / this.bounds.x;
+    this.mesh.position.x = 0.5 * (minX + domainMaxX);
 
     if (typeof engine.setDeformParams === 'function') {
       engine.setDeformParams(params.deformRelax);

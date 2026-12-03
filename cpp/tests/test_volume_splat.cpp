@@ -118,7 +118,7 @@ void testAnisotropicSplatMassConservation() {
     sph_volume::VolumeGrid grid;
     sph_volume::splatParticlesToVolumeGrid(
         1, pos, vel, jVal, nullptr, 0.10f, F, invF, foam,
-        restVol, 0.5f, 0.5f, 0.25f, nx, ny, nz, 1.35f, grid
+        restVol, -0.5f, 0.5f, 0.5f, 0.25f, nx, ny, nz, 1.35f, grid
     );
 
     const float dV = (1.0f / nx) * (1.0f / ny) * (0.5f / nz);
@@ -169,6 +169,48 @@ void testSolverStepsAndSplat(const char* name) {
     std::cout << "[PASS] " << name << " step + splat + reset (maxRho=" << maxRho << ")\n";
 }
 
+template <typename SolverT>
+void testWaveWallMotionAndBounds(const char* name) {
+    SolverT solver;
+    solver.setWaveWall(true, 1.0f, 0.24f); // Oscillates in [0.38, 0.62] around 0.5
+
+    float minWallX = 1.0f;
+    float maxWallX = -1.0f;
+    const float dt = 0.01f; // 100 steps = 1.0 second = 1 full cycle at 1 Hz
+    for (int step = 0; step < 100; ++step) {
+        solver.step(dt, 1);
+        float rx = solver.getRightWallX();
+        minWallX = std::min(minWallX, rx);
+        maxWallX = std::max(maxWallX, rx);
+
+        for (int i = 0; i < solver.getParticleCount(); ++i) {
+            float px = solver.positions[i * 3 + 0];
+            float py = solver.positions[i * 3 + 1];
+            float pz = solver.positions[i * 3 + 2];
+            assert(std::isfinite(px) && std::isfinite(py) && std::isfinite(pz));
+            assert(px >= -solver.boundsHalfX - 1e-4f && px <= rx + 1e-4f);
+        }
+    }
+    assert(maxWallX > 0.61f && maxWallX <= 0.621f);
+    assert(minWallX < 0.39f && minWallX >= 0.379f);
+
+    // Advance into outward half-cycle (0.15s -> x > 0.5), then disable and verify it stops at 0.5
+    for (int step = 0; step < 15; ++step) {
+        solver.step(dt, 1);
+    }
+    assert(solver.getRightWallX() > 0.55f);
+    solver.setWaveWall(false, 1.0f, 0.24f);
+    for (int step = 0; step < 60; ++step) {
+        solver.step(dt, 1);
+    }
+    assert(std::abs(solver.getRightWallX() - 0.5f) < 1e-5f);
+
+    solver.computeVolumeGrid(48, 48, 24, 1.35f);
+    solver.resetDamBreak();
+    assert(solver.getRightWallX() == 0.5f);
+    std::cout << "[PASS] " << name << " waveWall (minX=" << minWallX << ", maxX=" << maxWallX << ")\n";
+}
+
 } // namespace
 
 int main() {
@@ -178,5 +220,8 @@ int main() {
     testSolverStepsAndSplat<AdaptiveMLSSPHSolver>("AdaptiveMLSSPHSolver");
     testSolverStepsAndSplat<ImplicitSPHSolver>("ImplicitSPHSolver");
     testSolverStepsAndSplat<SPHFluidSolver>("SPHFluidSolver");
+    testWaveWallMotionAndBounds<AdaptiveMLSSPHSolver>("AdaptiveMLSSPHSolver");
+    testWaveWallMotionAndBounds<ImplicitSPHSolver>("ImplicitSPHSolver");
+    testWaveWallMotionAndBounds<SPHFluidSolver>("SPHFluidSolver");
     return 0;
 }

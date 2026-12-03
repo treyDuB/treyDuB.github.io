@@ -43,6 +43,7 @@ void SPHFluidSolver::resetDamBreak() {
     }
     std::fill(jApprox.begin(), jApprox.end(), 1.0f);
     sph_volume::initDeformationBuffers(numParticles, defGrad, invDefGrad, foamAttr);
+    waveWall.reset(boundsHalfX);
 }
 
 void SPHFluidSolver::step(float dt, int substeps) {
@@ -59,6 +60,7 @@ void SPHFluidSolver::step(float dt, int substeps) {
     float subDt = dt / static_cast<float>(substeps);
 
     for (int s = 0; s < substeps; ++s) {
+        waveWall.advance(subDt, boundsHalfX);
         // 1. Compute Density & Pressure (Poly6 Kernel)
         for (int i = 0; i < numParticles; ++i) {
             float rho = 0.0f;
@@ -123,19 +125,27 @@ void SPHFluidSolver::step(float dt, int substeps) {
 
         // 3. Symplectic Euler Integration & Tank Boundary Collisions
         const float damping = -0.4f;
-        const float bounds[3] = { boundsHalfX, boundsHalfY, boundsHalfZ };
+        const float boundsLow[3] = { -boundsHalfX, -boundsHalfY, -boundsHalfZ };
+        const float boundsHigh[3] = { waveWall.rightBoundX, boundsHalfY, boundsHalfZ };
         for (int i = 0; i < numParticles; ++i) {
             for (int axis = 0; axis < 3; ++axis) {
                 int idx = i * 3 + axis;
                 velocities[idx] += subDt * (forces[idx] / densities[i]);
                 positions[idx] += subDt * velocities[idx];
 
-                if (positions[idx] < -bounds[axis]) {
-                    positions[idx] = -bounds[axis];
+                if (positions[idx] < boundsLow[axis]) {
+                    positions[idx] = boundsLow[axis];
                     velocities[idx] *= damping;
-                } else if (positions[idx] > bounds[axis]) {
-                    positions[idx] = bounds[axis];
-                    velocities[idx] *= damping;
+                } else if (positions[idx] > boundsHigh[axis]) {
+                    positions[idx] = boundsHigh[axis];
+                    if (axis == 0) {
+                        float vRel = velocities[idx] - waveWall.rightWallVelX;
+                        if (vRel > 0.0f) {
+                            velocities[idx] = waveWall.rightWallVelX - 0.4f * vRel;
+                        }
+                    } else {
+                        velocities[idx] *= damping;
+                    }
                 }
             }
         }
@@ -197,7 +207,8 @@ void SPHFluidSolver::computeVolumeGrid(int nx, int ny, int nz, float radiusScale
         invDefGrad.data(),
         foamAttr.data(),
         restVolume,
-        boundsHalfX,
+        -boundsHalfX,
+        waveWall.getVolumeMaxX(boundsHalfX),
         boundsHalfY,
         boundsHalfZ,
         nx,

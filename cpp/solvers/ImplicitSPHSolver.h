@@ -1,5 +1,6 @@
 #pragma once
 #include "VolumeSplatter.h"
+#include "WaveWallUtils.h"
 #include <vector>
 
 class ImplicitSPHSolver {
@@ -14,6 +15,7 @@ public:
     std::vector<float> foamAttr;    // Per-particle strain-rate + vorticity magnitude
     float deformRelaxation = 0.08f; // Viscoplastic relaxation rate toward isotropic J^(1/3)*I
     sph_volume::VolumeGrid volumeGrid;
+    sph_wall::WaveWallState waveWall;
 
     // Sim-defined parameters
     float hbar = 0.10f;             // SPH support radius (2.0 * spacing)
@@ -48,6 +50,11 @@ public:
                          float dx, float dy, float dz,
                          float vx, float vy, float vz);
     void computeVolumeGrid(int nx, int ny, int nz, float radiusScale);
+    void setWaveWall(bool enabled, float frequency, float distance) {
+        waveWall.setParams(enabled, frequency, distance);
+    }
+    float getRightWallX() const { return waveWall.rightBoundX; }
+    float getVolumeMaxX() const { return waveWall.getVolumeMaxX(boundsHalfX); }
 
 private:
     int nPad = 0;
