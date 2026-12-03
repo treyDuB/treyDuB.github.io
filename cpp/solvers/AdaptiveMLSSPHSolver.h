@@ -16,6 +16,7 @@ public:
     std::vector<float> foamAttr;    // Per-particle strain-rate + vorticity magnitude
     float deformRelaxation = 0.08f; // Viscoplastic relaxation rate toward isotropic J^(1/3)*I
     sph_volume::VolumeGrid volumeGrid;
+    std::vector<float> gpuSplatData;
     sph_wall::WaveWallState waveWall;
 
     // Adaptive K-NN & MLS parameters
@@ -57,6 +58,7 @@ public:
                          float dx, float dy, float dz,
                          float vx, float vy, float vz);
     void computeVolumeGrid(int nx, int ny, int nz, float radiusScale);
+    void computeSplatBuffer(float radiusScale);
     void setWaveWall(bool enabled, float frequency, float distance) {
         waveWall.setParams(enabled, frequency, distance);
     }

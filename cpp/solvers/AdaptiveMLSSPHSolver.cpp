@@ -1256,6 +1256,23 @@ void AdaptiveMLSSPHSolver::computeVolumeGrid(int nx, int ny, int nz, float radiu
     );
 }
 
+void AdaptiveMLSSPHSolver::computeSplatBuffer(float radiusScale) {
+    sph_volume::packGPUSplatDescriptors(
+        numParticles,
+        positions.data(),
+        velocities.data(),
+        jPrev.data(),
+        useAdaptiveRadius ? hAdaptive.data() : nullptr,
+        hbar,
+        defGrad.data(),
+        invDefGrad.data(),
+        foamAttr.data(),
+        restVolume,
+        radiusScale,
+        gpuSplatData
+    );
+}
+
 void AdaptiveMLSSPHSolver::applyMouseForce(float ox, float oy, float oz,
                                            float dx, float dy, float dz,
                                            float vx, float vy, float vz) {

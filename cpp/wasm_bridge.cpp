@@ -70,6 +70,16 @@ public:
         );
     }
 
+    void updateSplatBuffer(float radiusScale) {
+        solver.computeSplatBuffer(radiusScale);
+    }
+
+    emscripten::val getSplatBufferView() {
+        return emscripten::val(
+            emscripten::typed_memory_view(solver.gpuSplatData.size(), solver.gpuSplatData.data())
+        );
+    }
+
     void setWaveWall(bool enabled, float frequency, float distance) {
         solver.setWaveWall(enabled, frequency, distance);
     }
@@ -146,6 +156,16 @@ public:
     emscripten::val getVolumeGridView() {
         return emscripten::val(
             emscripten::typed_memory_view(solver.volumeGrid.rgba16f.size(), solver.volumeGrid.rgba16f.data())
+        );
+    }
+
+    void updateSplatBuffer(float radiusScale) {
+        solver.computeSplatBuffer(radiusScale);
+    }
+
+    emscripten::val getSplatBufferView() {
+        return emscripten::val(
+            emscripten::typed_memory_view(solver.gpuSplatData.size(), solver.gpuSplatData.data())
         );
     }
 
@@ -233,6 +253,16 @@ public:
         );
     }
 
+    void updateSplatBuffer(float radiusScale) {
+        solver.computeSplatBuffer(radiusScale);
+    }
+
+    emscripten::val getSplatBufferView() {
+        return emscripten::val(
+            emscripten::typed_memory_view(solver.gpuSplatData.size(), solver.gpuSplatData.data())
+        );
+    }
+
     void setWaveWall(bool enabled, float frequency, float distance) {
         solver.setWaveWall(enabled, frequency, distance);
     }
@@ -261,6 +291,8 @@ EMSCRIPTEN_BINDINGS(sim_module) {
         .function("setDeformParams", &SimEngine::setDeformParams)
         .function("updateVolumeGrid", &SimEngine::updateVolumeGrid)
         .function("getVolumeGridView", &SimEngine::getVolumeGridView)
+        .function("updateSplatBuffer", &SimEngine::updateSplatBuffer)
+        .function("getSplatBufferView", &SimEngine::getSplatBufferView)
         .function("setWaveWall", &SimEngine::setWaveWall)
         .function("getRightWallX", &SimEngine::getRightWallX)
         .function("getVolumeMaxX", &SimEngine::getVolumeMaxX);
@@ -279,6 +311,8 @@ EMSCRIPTEN_BINDINGS(sim_module) {
         .function("setDeformParams", &ImplicitSimEngine::setDeformParams)
         .function("updateVolumeGrid", &ImplicitSimEngine::updateVolumeGrid)
         .function("getVolumeGridView", &ImplicitSimEngine::getVolumeGridView)
+        .function("updateSplatBuffer", &ImplicitSimEngine::updateSplatBuffer)
+        .function("getSplatBufferView", &ImplicitSimEngine::getSplatBufferView)
         .function("setWaveWall", &ImplicitSimEngine::setWaveWall)
         .function("getRightWallX", &ImplicitSimEngine::getRightWallX)
         .function("getVolumeMaxX", &ImplicitSimEngine::getVolumeMaxX);
@@ -298,6 +332,8 @@ EMSCRIPTEN_BINDINGS(sim_module) {
         .function("setDeformParams", &AdaptiveMLSSimEngine::setDeformParams)
         .function("updateVolumeGrid", &AdaptiveMLSSimEngine::updateVolumeGrid)
         .function("getVolumeGridView", &AdaptiveMLSSimEngine::getVolumeGridView)
+        .function("updateSplatBuffer", &AdaptiveMLSSimEngine::updateSplatBuffer)
+        .function("getSplatBufferView", &AdaptiveMLSSimEngine::getSplatBufferView)
         .function("setWaveWall", &AdaptiveMLSSimEngine::setWaveWall)
         .function("getRightWallX", &AdaptiveMLSSimEngine::getRightWallX)
         .function("getVolumeMaxX", &AdaptiveMLSSimEngine::getVolumeMaxX);

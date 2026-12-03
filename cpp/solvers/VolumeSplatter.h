@@ -278,6 +278,100 @@ struct VolumeGrid {
     }
 };
 
+struct ParticleSplatParams {
+    float px, py, pz, hi;
+    float ex, ey, ez;
+    float m00, m01, m02;
+    float m10, m11, m12;
+    float m20, m21, m22;
+    float weightScale;
+    float valG;
+    float valB;
+    float valA;
+};
+
+inline ParticleSplatParams computeParticleSplatParams(int i,
+                                                    const float* positions,
+                                                    const float* velocities,
+                                                    const float* jValues,
+                                                    const float* hPerParticle,
+                                                    float fixedH,
+                                                    const float* defGrad,
+                                                    const float* invDefGrad,
+                                                    const float* foamAttr,
+                                                    float restVolume,
+                                                    float clampedScale) {
+    ParticleSplatParams out{};
+    out.px = positions[i * 3 + 0];
+    out.py = positions[i * 3 + 1];
+    out.pz = positions[i * 3 + 2];
+
+    const float vx = velocities[i * 3 + 0];
+    const float vy = velocities[i * 3 + 1];
+    const float vz = velocities[i * 3 + 2];
+    const float speed = std::sqrt(vx * vx + vy * vy + vz * vz);
+
+    out.hi = ((hPerParticle != nullptr) ? hPerParticle[i] : fixedH) * clampedScale;
+    const float invHi = 1.0f / out.hi;
+
+    const float* F = &defGrad[static_cast<size_t>(i) * 9];
+    const float* invF = &invDefGrad[static_cast<size_t>(i) * 9];
+
+    // Exact tight world-space half-extents of ellipsoid ||F^-1 r|| <= h_i:
+    // max |r_a| = h_i * ||row_a(F)||_2
+    out.ex = out.hi * std::sqrt(F[0] * F[0] + F[1] * F[1] + F[2] * F[2]);
+    out.ey = out.hi * std::sqrt(F[3] * F[3] + F[4] * F[4] + F[5] * F[5]);
+    out.ez = out.hi * std::sqrt(F[6] * F[6] + F[7] * F[7] + F[8] * F[8]);
+
+    // Volume-preserving anisotropic normalization: det(invF / hi)
+    out.m00 = invF[0] * invHi; out.m01 = invF[1] * invHi; out.m02 = invF[2] * invHi;
+    out.m10 = invF[3] * invHi; out.m11 = invF[4] * invHi; out.m12 = invF[5] * invHi;
+    out.m20 = invF[6] * invHi; out.m21 = invF[7] * invHi; out.m22 = invF[8] * invHi;
+
+    const float detM = std::abs(out.m00 * (out.m11 * out.m22 - out.m12 * out.m21)
+                              - out.m01 * (out.m10 * out.m22 - out.m12 * out.m20)
+                              + out.m02 * (out.m10 * out.m21 - out.m11 * out.m20));
+    out.weightScale = restVolume * kPoly6Norm * detM;
+    out.valG = (foamAttr != nullptr ? foamAttr[i] : 0.0f) + 0.5f * speed;
+    out.valB = (jValues != nullptr) ? (1.0f - jValues[i]) : 0.0f;
+    out.valA = speed;
+    return out;
+}
+
+/**
+ * Packs per-particle anisotropic ellipsoid descriptors (20 floats = 5 x vec4 per particle)
+ * for GPU instanced volume splatting.
+ */
+inline void packGPUSplatDescriptors(int numParticles,
+                                    const float* positions,
+                                    const float* velocities,
+                                    const float* jValues,
+                                    const float* hPerParticle,
+                                    float fixedH,
+                                    const float* defGrad,
+                                    const float* invDefGrad,
+                                    const float* foamAttr,
+                                    float restVolume,
+                                    float radiusScale,
+                                    std::vector<float>& outDescriptors) {
+    outDescriptors.resize(static_cast<size_t>(numParticles) * 20);
+    const float clampedScale = std::max(0.5f, radiusScale);
+    float* __restrict__ pOut = outDescriptors.data();
+
+    for (int i = 0; i < numParticles; ++i) {
+        const ParticleSplatParams sp = computeParticleSplatParams(
+            i, positions, velocities, jValues, hPerParticle, fixedH,
+            defGrad, invDefGrad, foamAttr, restVolume, clampedScale
+        );
+        const size_t base = static_cast<size_t>(i) * 20;
+        pOut[base + 0] = sp.px;  pOut[base + 1] = sp.py;  pOut[base + 2] = sp.pz;  pOut[base + 3] = sp.hi;
+        pOut[base + 4] = sp.m00; pOut[base + 5] = sp.m01; pOut[base + 6] = sp.m02; pOut[base + 7] = sp.weightScale;
+        pOut[base + 8] = sp.m10; pOut[base + 9] = sp.m11; pOut[base + 10] = sp.m12; pOut[base + 11] = sp.valG;
+        pOut[base + 12] = sp.m20; pOut[base + 13] = sp.m21; pOut[base + 14] = sp.m22; pOut[base + 15] = 0.0f;
+        pOut[base + 16] = sp.ex;  pOut[base + 17] = sp.ey;  pOut[base + 18] = sp.ez;  pOut[base + 19] = 0.0f;
+    }
+}
+
 /**
  * Splats anisotropic SPH kernels using F_i^-1 into a 3D grid and packs RGBA16F output:
  *   R: Normalized density (rho / rho_0)
@@ -341,46 +435,25 @@ inline void splatParticlesToVolumeGrid(int numParticles,
 #endif
 
     for (int i = 0; i < numParticles; ++i) {
-        const float px = positions[i * 3 + 0];
-        const float py = positions[i * 3 + 1];
-        const float pz = positions[i * 3 + 2];
+        const ParticleSplatParams sp = computeParticleSplatParams(
+            i, positions, velocities, jValues, hPerParticle, fixedH,
+            defGrad, invDefGrad, foamAttr, restVolume, clampedScale
+        );
+        const float px = sp.px, py = sp.py, pz = sp.pz;
+        const float m00 = sp.m00, m01 = sp.m01, m02 = sp.m02;
+        const float m10 = sp.m10, m11 = sp.m11, m12 = sp.m12;
+        const float m20 = sp.m20, m21 = sp.m21, m22 = sp.m22;
+        const float weightScale = sp.weightScale;
+        const float valG = sp.valG;
+        const float valB = sp.valB;
+        const float valA = sp.valA;
 
-        const float vx = velocities[i * 3 + 0];
-        const float vy = velocities[i * 3 + 1];
-        const float vz = velocities[i * 3 + 2];
-        const float speed = std::sqrt(vx * vx + vy * vy + vz * vz);
-
-        const float hi = ((hPerParticle != nullptr) ? hPerParticle[i] : fixedH) * clampedScale;
-        const float invHi = 1.0f / hi;
-
-        const float* F = &defGrad[static_cast<size_t>(i) * 9];
-        const float* invF = &invDefGrad[static_cast<size_t>(i) * 9];
-
-        // Exact tight world-space half-extents of ellipsoid ||F^-1 r|| <= h_i:
-        // max |r_a| = h_i * ||row_a(F)||_2
-        const float ex = hi * std::sqrt(F[0] * F[0] + F[1] * F[1] + F[2] * F[2]);
-        const float ey = hi * std::sqrt(F[3] * F[3] + F[4] * F[4] + F[5] * F[5]);
-        const float ez = hi * std::sqrt(F[6] * F[6] + F[7] * F[7] + F[8] * F[8]);
-
-        int ixMin = std::clamp(static_cast<int>(std::floor((px - ex - minX) * invDx)), 0, nx - 1);
-        int ixMax = std::clamp(static_cast<int>(std::ceil((px + ex - minX) * invDx)), 0, nx - 1);
-        int iyMin = std::clamp(static_cast<int>(std::floor((py - ey - minY) * invDy)), 0, ny - 1);
-        int iyMax = std::clamp(static_cast<int>(std::ceil((py + ey - minY) * invDy)), 0, ny - 1);
-        int izMin = std::clamp(static_cast<int>(std::floor((pz - ez - minZ) * invDz)), 0, nz - 1);
-        int izMax = std::clamp(static_cast<int>(std::ceil((pz + ez - minZ) * invDz)), 0, nz - 1);
-
-        // Volume-preserving anisotropic normalization: det(invF / hi)
-        const float m00 = invF[0] * invHi, m01 = invF[1] * invHi, m02 = invF[2] * invHi;
-        const float m10 = invF[3] * invHi, m11 = invF[4] * invHi, m12 = invF[5] * invHi;
-        const float m20 = invF[6] * invHi, m21 = invF[7] * invHi, m22 = invF[8] * invHi;
-
-        const float detM = std::abs(m00 * (m11 * m22 - m12 * m21)
-                                  - m01 * (m10 * m22 - m12 * m20)
-                                  + m02 * (m10 * m21 - m11 * m20));
-        const float weightScale = restVolume * kPoly6Norm * detM;
-        const float valG = (foamAttr != nullptr ? foamAttr[i] : 0.0f) + 0.5f * speed;
-        const float valB = (jValues != nullptr) ? (1.0f - jValues[i]) : 0.0f;
-        const float valA = speed;
+        int ixMin = std::clamp(static_cast<int>(std::floor((px - sp.ex - minX) * invDx)), 0, nx - 1);
+        int ixMax = std::clamp(static_cast<int>(std::ceil((px + sp.ex - minX) * invDx)), 0, nx - 1);
+        int iyMin = std::clamp(static_cast<int>(std::floor((py - sp.ey - minY) * invDy)), 0, ny - 1);
+        int iyMax = std::clamp(static_cast<int>(std::ceil((py + sp.ey - minY) * invDy)), 0, ny - 1);
+        int izMin = std::clamp(static_cast<int>(std::floor((pz - sp.ez - minZ) * invDz)), 0, nz - 1);
+        int izMax = std::clamp(static_cast<int>(std::ceil((pz + sp.ez - minZ) * invDz)), 0, nz - 1);
 
 #ifdef __wasm_simd128__
         const v128_t vM00 = wasm_f32x4_splat(m00);

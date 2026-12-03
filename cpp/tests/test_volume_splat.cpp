@@ -139,6 +139,20 @@ void testAnisotropicSplatMassConservation() {
     }
     assert(maxRho > 0.05f);
     assert(std::abs(integral - restVol) < restVol * 0.05);
+
+    std::vector<float> descriptors;
+    sph_volume::packGPUSplatDescriptors(
+        1, pos, vel, jVal, nullptr, 0.10f, F, invF, foam, restVol, 1.35f, descriptors
+    );
+    assert(descriptors.size() == 20u);
+    assert(std::abs(descriptors[0] - 0.0f) < 1e-6f);
+    assert(std::abs(descriptors[3] - 0.135f) < 1e-6f);
+    assert(std::abs(descriptors[16] - 0.135f * 1.6f) < 1e-5f);
+    assert(std::abs(descriptors[17] - 0.135f * 0.625f) < 1e-5f);
+    assert(std::abs(descriptors[18] - 0.135f * 1.0f) < 1e-5f);
+    assert(descriptors[7] > 0.0f);
+    assert(std::abs(descriptors[11] - (2.0f + 0.5f * 1.5f)) < 1e-5f);
+
     std::cout << "[PASS] anisotropic splat mass conservation (integral=" << integral
               << ", expected=" << restVol << ")\n";
 }

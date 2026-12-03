@@ -219,6 +219,24 @@ void SPHFluidSolver::computeVolumeGrid(int nx, int ny, int nz, float radiusScale
     );
 }
 
+void SPHFluidSolver::computeSplatBuffer(float radiusScale) {
+    const float restVolume = spacing * spacing * spacing;
+    sph_volume::packGPUSplatDescriptors(
+        numParticles,
+        positions.data(),
+        velocities.data(),
+        jApprox.data(),
+        nullptr,
+        h,
+        defGrad.data(),
+        invDefGrad.data(),
+        foamAttr.data(),
+        restVolume,
+        radiusScale,
+        gpuSplatData
+    );
+}
+
 void SPHFluidSolver::applyMouseForce(float ox, float oy, float oz,
                                      float dx, float dy, float dz,
                                      float vx, float vy, float vz) {
