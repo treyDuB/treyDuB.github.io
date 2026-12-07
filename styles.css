@@ -378,9 +378,34 @@ p {
 	text-align: center;
 }
 
+.footer-inner {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 16px;
+	flex-wrap: wrap;
+}
+
 .site-footer p {
 	font-size: 0.9rem;
 	color: var(--text-muted);
+}
+
+.footer-links {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	flex-wrap: wrap;
+	font-size: 0.9rem;
+	color: var(--text-muted);
+}
+
+.footer-links a {
+	color: var(--text-secondary);
+}
+
+.footer-links a:hover {
+	color: var(--accent);
 }
 
 /* Responsive */
@@ -402,5 +427,9 @@ p {
 
 	.section {
 		margin-bottom: 48px;
+	}
+
+	.footer-inner {
+		justify-content: center;
 	}
 }
