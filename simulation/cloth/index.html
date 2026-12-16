@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Progressive Inverse Cloth Simulation — Trey DuBose</title>
+    <link rel="icon" href="../../assets/icons/TD.png" />
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #0f1117;
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        color: #e2e8f0;
+      }
+      #hud {
+        position: fixed;
+        top: 12px;
+        left: 12px;
+        z-index: 10;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        pointer-events: none;
+      }
+      #hud .hud-nav {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 8px;
+        pointer-events: auto;
+      }
+      #hud a {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        color: #e2e8f0;
+        text-decoration: none;
+        font-size: 13px;
+        font-weight: 500;
+        height: 36px;
+        padding: 0 12px;
+        border-radius: 8px;
+        background: rgba(11, 14, 20, 0.8);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        backdrop-filter: blur(8px);
+        transition: background-color 0.2s ease, border-color 0.2s ease;
+      }
+      #hud a.hud-logo {
+        padding: 0 9px;
+      }
+      #hud a.hud-logo img {
+        width: 20px;
+        height: 20px;
+        display: block;
+        object-fit: contain;
+      }
+      #hud a:hover {
+        background: rgba(22, 27, 38, 0.92);
+        border-color: rgba(0, 184, 92, 0.55);
+      }
+      #hud .badge {
+        display: inline-flex;
+        align-items: center;
+        height: 36px;
+        padding: 0 12px;
+        border-radius: 8px;
+        font-size: 13px;
+        font-weight: 500;
+        font-variant-numeric: tabular-nums;
+        color: #e2e8f0;
+        background: rgba(11, 14, 20, 0.8);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        backdrop-filter: blur(8px);
+        white-space: nowrap;
+      }
+      #hud .hint {
+        font-size: 12px;
+        color: #94a3b8;
+        padding: 4px 10px;
+        border-radius: 6px;
+        background: rgba(11, 14, 20, 0.7);
+        border: 1px solid rgba(255, 255, 255, 0.06);
+        width: fit-content;
+      }
+      #level-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        height: 36px;
+        padding: 0 12px;
+        border-radius: 8px;
+        font-size: 12px;
+        font-weight: 500;
+        font-variant-numeric: tabular-nums;
+        color: #94a3b8;
+        background: rgba(11, 14, 20, 0.8);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        backdrop-filter: blur(8px);
+        white-space: nowrap;
+      }
+      #level-badge[hidden] {
+        display: none;
+      }
+      #level-badge .lvl-chip {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 20px;
+        height: 20px;
+        padding: 0 5px;
+        border-radius: 5px;
+        color: #94a3b8;
+        background: rgba(255, 255, 255, 0.06);
+        transition: all 0.15s ease;
+      }
+      #level-badge .lvl-chip.active {
+        color: #0b0e14;
+        background: #38bdf8;
+        font-weight: 700;
+      }
+      #level-badge .lvl-chip.done {
+        color: #34d399;
+        background: rgba(16, 185, 129, 0.16);
+      }
+      #energy-panel {
+        position: fixed;
+        bottom: 12px;
+        left: 12px;
+        z-index: 10;
+        min-width: 240px;
+        padding: 10px 12px;
+        border-radius: 8px;
+        background: rgba(11, 14, 20, 0.82);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        backdrop-filter: blur(8px);
+        font-size: 12px;
+        font-variant-numeric: tabular-nums;
+        line-height: 1.5;
+        pointer-events: auto;
+      }
+      #energy-panel .panel-title {
+        font-weight: 600;
+        color: #f8fafc;
+        margin-bottom: 4px;
+        display: flex;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      #energy-panel .row {
+        display: flex;
+        justify-content: space-between;
+        color: #cbd5e1;
+      }
+      #energy-panel .row.total {
+        margin-top: 4px;
+        padding-top: 4px;
+        border-top: 1px solid rgba(255, 255, 255, 0.12);
+        color: #38bdf8;
+        font-weight: 600;
+      }
+      #energy-panel .status-note {
+        margin-top: 6px;
+        color: #fbbf24;
+        font-size: 11px;
+      }
+      #loss-panel {
+        position: fixed;
+        bottom: 12px;
+        left: 264px;
+        z-index: 10;
+        width: 280px;
+        padding: 10px 12px;
+        border-radius: 8px;
+        background: rgba(11, 14, 20, 0.84);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        backdrop-filter: blur(8px);
+        font-size: 12px;
+        font-variant-numeric: tabular-nums;
+        line-height: 1.45;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        pointer-events: auto;
+      }
+      #loss-panel[hidden] {
+        display: none;
+      }
+      #loss-panel .panel-title {
+        font-weight: 600;
+        color: #f8fafc;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+      }
+      #loss-panel .loss-meta {
+        font-size: 11px;
+        color: #38bdf8;
+      }
+      #loss-chart {
+        width: 100%;
+        height: 76px;
+        background: rgba(15, 23, 42, 0.72);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 5px;
+        display: block;
+      }
+      #loss-log {
+        max-height: 92px;
+        overflow-y: auto;
+        font-size: 11px;
+        color: #cbd5e1;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      #loss-log .log-row {
+        display: flex;
+        justify-content: space-between;
+        gap: 6px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="hud">
+      <div class="hud-nav">
+        <a class="hud-logo" href="../../" title="Back to Portfolio" aria-label="Back to Portfolio">
+          <img src="../../assets/icons/TD.png" alt="TD Logo" />
+        </a>
+        <a href="../">More Simulations</a>
+        <div id="backend-badge" class="badge">Initializing...</div>
+        <div id="fps-badge" class="badge" aria-live="polite">-- FPS</div>
+        <div id="solver-badge" class="badge">Newton: 0 · PCG: 0</div>
+        <div id="level-badge" aria-live="polite" hidden></div>
+      </div>
+      <div class="hint">Orbit: Drag &middot; Zoom: Scroll &middot; Pan: Right-Drag</div>
+    </div>
+
+    <div id="energy-panel" aria-live="polite">
+      <div class="panel-title">
+        <span>Energy Breakdown</span>
+        <span id="step-counter">Step 0</span>
+      </div>
+      <div id="energy-rows"></div>
+      <div id="wasm-note" class="status-note" hidden></div>
+    </div>
+
+    <div id="loss-panel" aria-live="polite" hidden>
+      <div class="panel-title">
+        <span>Inverse Loss</span>
+        <span id="loss-meta" class="loss-meta">Idle</span>
+      </div>
+      <svg id="loss-chart" viewBox="0 0 256 76" preserveAspectRatio="none"></svg>
+      <div id="loss-log"></div>
+    </div>
+
+    <script type="module" src="./main.js"></script>
+  </body>
+</html>

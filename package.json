@@ -5,8 +5,10 @@
   "main": "main.js",
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
+    "build": "npm run build:wasm:cloth && vite build",
     "preview": "vite preview",
+    "test:cloth-cpp": "g++ -std=c++17 -O2 -Wall -Wextra -Icpp cpp/tests/test_cloth_scaffold.cpp cpp/cloth/SparseLinear.cpp cpp/cloth/ClothScenes.cpp cpp/cloth/ProgressiveHierarchy.cpp cpp/cloth/InverseDynamics.cpp cpp/cloth/ClothSolver.cpp cpp/cloth/energies/InertiaEnergy.cpp cpp/cloth/energies/BodyForceEnergy.cpp cpp/cloth/energies/DBCEnergy.cpp cpp/cloth/energies/ARAPMembraneEnergy.cpp cpp/cloth/energies/DihedralBendingEnergy.cpp cpp/cloth/energies/WindEnergy.cpp cpp/cloth/energies/BarrierEnergy.cpp cpp/cloth/energies/FrictionEnergy.cpp -o test_cloth_scaffold.exe && node -e \"const fs=require('fs'),cp=require('child_process');try{cp.execFileSync('./test_cloth_scaffold.exe',{stdio:'inherit'})}finally{try{fs.unlinkSync('test_cloth_scaffold.exe')}catch{}}\"",
+    "build:wasm:cloth": "node scripts/build-cloth-wasm.cjs",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "repository": {
