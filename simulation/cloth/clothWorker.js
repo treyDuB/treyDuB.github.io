@@ -14,6 +14,7 @@ function buildFallbackClothGrid(nSeg, sceneId = 0) {
   const positions = new Float32Array(numVertices * 3);
   const step = 1.0 / nSeg;
   const isToss = sceneId === 1 || sceneId === 2;
+  const isTwist = sceneId === 3;
   const offY = sceneId === 2 ? 0.45 : 0.35;
   const offZ = sceneId === 2 ? -0.6 : -0.7;
 
@@ -24,6 +25,10 @@ function buildFallbackClothGrid(nSeg, sceneId = 0) {
         positions[idx + 0] = 0.5 - i * step;
         positions[idx + 1] = offY;
         positions[idx + 2] = 0.5 - j * step + offZ;
+      } else if (isTwist) {
+        positions[idx + 0] = 0.5 - i * step;
+        positions[idx + 1] = 0.35;
+        positions[idx + 2] = 0.5 - j * step;
       } else {
         positions[idx + 0] = 0.5 - i * step;
         positions[idx + 1] = 0.5 - j * step + 0.5;
@@ -46,15 +51,40 @@ function buildFallbackClothGrid(nSeg, sceneId = 0) {
     }
   }
 
-  const pinned = isToss ? new Uint32Array(0) : new Uint32Array(verts1D);
-  if (!isToss) {
+  let pinned = new Uint32Array(0);
+  if (isTwist) {
+    pinned = new Uint32Array(verts1D * 2);
+    for (let j = 0; j <= nSeg; j++) {
+      pinned[j * 2 + 0] = j * verts1D;
+      pinned[j * 2 + 1] = j * verts1D + nSeg;
+    }
+  } else if (!isToss) {
+    pinned = new Uint32Array(verts1D);
     for (let i = 0; i <= nSeg; i++) {
       pinned[i] = i;
     }
   }
 
   let targetPositions = new Float32Array(0);
-  if (!isToss) {
+  if (isTwist) {
+    targetPositions = new Float32Array(verts1D * 2 * 3);
+    const theta = 1.5 * 1.2;
+    const cosT = Math.cos(theta);
+    const sinT = Math.sin(theta);
+    for (let j = 0; j <= nSeg; j++) {
+      const rIdx = j * verts1D;
+      const lIdx = j * verts1D + nSeg;
+      const rz0 = positions[rIdx * 3 + 2];
+      targetPositions[j * 6 + 0] = positions[rIdx * 3 + 0];
+      targetPositions[j * 6 + 1] = 0.35 - rz0 * sinT;
+      targetPositions[j * 6 + 2] = rz0 * cosT;
+
+      const lz0 = positions[lIdx * 3 + 2];
+      targetPositions[j * 6 + 3] = positions[lIdx * 3 + 0];
+      targetPositions[j * 6 + 4] = 0.35 + lz0 * sinT;
+      targetPositions[j * 6 + 5] = lz0 * cosT;
+    }
+  } else if (!isToss) {
     targetPositions = new Float32Array(verts1D * 3);
     const lastRowStart = nSeg * verts1D;
     const angle = (40.0 * Math.PI) / 180.0;
@@ -266,6 +296,9 @@ function applyParams(p) {
   }
   if (typeof engine.setInitialVelocity === 'function') {
     engine.setInitialVelocity(p.initVelX, p.initVelY, p.initVelZ);
+  }
+  if (typeof engine.setTwistRate === 'function' && p.twistRate !== undefined) {
+    engine.setTwistRate(p.twistRate);
   }
 }
 

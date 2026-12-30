@@ -11,6 +11,7 @@ const SCENE_OPTIONS = {
   'Hanging Cloth': 0,
   'Cloth Toss: Flat Surface': 1,
   'Cloth Toss: Cube': 2,
+  'Cloth Twist': 3,
 };
 
 const SCENE_DEFAULTS = {
@@ -58,6 +59,22 @@ const SCENE_DEFAULTS = {
     inverseLR: 0.25,
     target: [0, -0.15, 0.05],
     camera: [1.75, 0.65, 1.65],
+  },
+  3: {
+    windType: 0,
+    windX: 0.0,
+    windY: 0.0,
+    windZ: 0.0,
+    initVelX: 0.0,
+    initVelY: 0.0,
+    initVelZ: 0.0,
+    enableDBC: true,
+    enableSelfCollision: true,
+    twistRate: 1.5,
+    inverseParamType: 0,
+    inverseLR: 0.25,
+    target: [0, 0.35, 0.0],
+    camera: [1.35, 0.95, 1.85],
   },
 };
 
@@ -125,6 +142,7 @@ function buildSolverPayload(params) {
     initVelX: params.initVelX,
     initVelY: params.initVelY,
     initVelZ: params.initVelZ,
+    twistRate: params.twistRate,
   };
 }
 
@@ -372,6 +390,7 @@ async function init() {
     kappa: 2e5,
     dHat: 0.008,
     enableSelfCollision: false,
+    twistRate: 1.5,
 
     // Physics & Material
     gravityY: -9.81,
@@ -422,6 +441,7 @@ async function init() {
   let webgpuCtx = null;
   let webgpuCanvas = null;
   if (!forceWasm) {
+    if (backendBadge) backendBadge.textContent = 'Requesting GPU...';
     webgpuCanvas = document.createElement('canvas');
     webgpuCanvas.style.display = 'block';
     webgpuCanvas.style.width = '100%';
@@ -474,6 +494,12 @@ async function init() {
       render: (cam) => gpuRenderer.render(cam, gpuSolver),
     };
     worker = new WebGPUClothBridge(gpuSolver, gpuRenderer);
+    worker.onInitProgress = (done, total) => {
+      if (backendBadge) {
+        backendBadge.textContent = `Compiling shaders (${done}/${total})...`;
+      }
+    };
+    gpuSolver.onFeaturesReady = () => markDirty();
     window.__clothDebug = {
       backend: 'webgpu',
       solver: gpuSolver,
@@ -976,6 +1002,7 @@ async function init() {
       params.initVelZ = preset.initVelZ;
       params.enableDBC = preset.enableDBC;
       params.enableSelfCollision = preset.enableSelfCollision;
+      if (preset.twistRate !== undefined) params.twistRate = preset.twistRate;
       if (preset.inverseParamType !== undefined) params.inverseParamType = preset.inverseParamType;
       if (preset.inverseLR !== undefined) params.inverseLR = preset.inverseLR;
       for (const c of sceneSyncControllers) c.updateDisplay();
@@ -1067,10 +1094,11 @@ async function init() {
   physFolder.add(params, 'membraneCompress', 1, 5e4, 100).name('Compress k').onChange(syncParams);
   physFolder.add(params, 'bendingStiffness', 0, 5e3, 10).name('Bending k').onChange(syncParams);
 
-  const contactFolder = gui.addFolder('Contact & Toss');
+  const contactFolder = gui.addFolder('Contact, Toss & Twist');
   sceneSyncControllers.push(contactFolder.add(params, 'initVelX', -5, 5, 0.1).name('Init Vel X').onChange(syncParams));
   sceneSyncControllers.push(contactFolder.add(params, 'initVelY', -5, 5, 0.1).name('Init Vel Y').onChange(syncParams));
   sceneSyncControllers.push(contactFolder.add(params, 'initVelZ', -5, 5, 0.1).name('Init Vel Z').onChange(syncParams));
+  sceneSyncControllers.push(contactFolder.add(params, 'twistRate', 0, 4, 0.1).name('Twist Rate (rad/s)').onChange(syncParams));
   contactFolder.add(params, 'muFriction', 0, 1, 0.05).name('Friction (mu)').onChange(syncParams);
   contactFolder.add(params, 'kappa', 1e3, 2e6, 1e4).name('Barrier k').onChange(syncParams);
   contactFolder.add(params, 'dHat', 0.002, 0.03, 0.001).name('Barrier dHat').onChange(syncParams);

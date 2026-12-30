@@ -11,6 +11,7 @@ export class WebGPUClothBridge {
     this._queue = Promise.resolve();
     this._pendingOps = 0;
     this._lastSnapshot = null;
+    this.onInitProgress = null;
   }
 
   hasPendingOps() {
@@ -49,20 +50,52 @@ export class WebGPUClothBridge {
     switch (msg.type) {
       case 'init': {
         this._enqueue(true, async (ep) => {
-          if (this.solver.device.__shaderCompilePromises) {
-            await Promise.all(this.solver.device.__shaderCompilePromises);
-          }
+          let solverDone = 0;
+          let solverTotal = 23;
+          let renderDone = 0;
+          let renderTotal = 10;
+          const reportProgress = () => {
+            if (this.onInitProgress) {
+              this.onInitProgress(solverDone + renderDone, solverTotal + renderTotal);
+            }
+          };
+
+          await Promise.all([
+            this.solver.initPipelines((d, t) => {
+              solverDone = d;
+              solverTotal = t;
+              reportProgress();
+            }),
+            this.renderer.initPipelines((d, t) => {
+              renderDone = d;
+              renderTotal = t;
+              reportProgress();
+            }),
+          ]);
+          if (ep !== this._epoch) return;
+
           if (msg.params) this.solver.setParams(msg.params);
           this.solver.initScene(
             msg.sceneId ?? 0,
             msg.nSeg ?? 20,
-            msg.progressive?.hierarchyLevels ?? 2
+            msg.progressive?.hierarchyLevels ?? 2,
+            { allocateProlong: false, allocateSensitivity: false }
           );
           if (msg.params) this.solver.setParams(msg.params);
-          const snapshot = await this.solver.refreshInitialStats();
+          await this.solver.ensureActiveFeatures();
           if (ep !== this._epoch) return;
+
+          const snapshot = this.solver.getStatusSnapshot();
           this._lastSnapshot = snapshot;
           this._emit({ type: 'ready', usingWebGPU: true, usingWasm: true, snapshot });
+
+          // Populate Step 0 energy panel asynchronously without blocking first render
+          this.solver.refreshInitialStats().then((statsSnap) => {
+            if (ep === this._epoch) {
+              this._lastSnapshot = statsSnap;
+              this.solver.onAsyncStats?.(statsSnap, 0);
+            }
+          }).catch(() => {});
         });
         break;
       }
@@ -73,13 +106,23 @@ export class WebGPUClothBridge {
           this.solver.initScene(
             msg.sceneId ?? this.solver.sceneId,
             msg.nSeg ?? this.solver.nSeg,
-            msg.progressive?.hierarchyLevels ?? 2
+            msg.progressive?.hierarchyLevels ?? 2,
+            { allocateProlong: false, allocateSensitivity: false }
           );
           if (msg.params) this.solver.setParams(msg.params);
-          const snapshot = await this.solver.refreshInitialStats();
+          await this.solver.ensureActiveFeatures();
           if (ep !== this._epoch) return;
+
+          const snapshot = this.solver.getStatusSnapshot();
           this._lastSnapshot = snapshot;
           this._emit({ type: 'frame', stepMs: 0, snapshot });
+
+          this.solver.refreshInitialStats().then((statsSnap) => {
+            if (ep === this._epoch) {
+              this._lastSnapshot = statsSnap;
+              this.solver.onAsyncStats?.(statsSnap, 0);
+            }
+          }).catch(() => {});
         });
         break;
       }
@@ -87,6 +130,7 @@ export class WebGPUClothBridge {
       case 'setParams': {
         this._enqueue(false, async () => {
           if (msg.params) this.solver.setParams(msg.params);
+          await this.solver.ensureActiveFeatures();
         });
         break;
       }

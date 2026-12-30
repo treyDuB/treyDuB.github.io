@@ -1,5 +1,10 @@
 import * as THREE from 'three';
-import { createStorageBuffer, createUniformBuffer } from './WebGPUContext.js';
+import {
+  createComputePipelinesAsync,
+  createRenderPipelinesAsync,
+  createStorageBuffer,
+  createUniformBuffer,
+} from './WebGPUContext.js';
 import { ENGINE_MODE } from './WebGPUSimSolver.js';
 import splatComputeWgsl from './wgsl/splatCompute.wgsl?raw';
 import volumeRenderWgsl from './wgsl/volumeRender.wgsl?raw';
@@ -64,7 +69,7 @@ function geometryToPosBuffer(device, geometry, label) {
 }
 
 export class WebGPUFluidRenderer {
-  constructor(gpuCtx, bounds = { x: 1.0, y: 1.0, z: 0.5 }) {
+  constructor(gpuCtx, bounds = { x: 1.0, y: 1.0, z: 0.5 }, options = {}) {
     this.gpuCtx = gpuCtx;
     this.device = gpuCtx.device;
     this.context = gpuCtx.context;
@@ -89,8 +94,14 @@ export class WebGPUFluidRenderer {
     this._lastRaymarchDomainMaxX = null;
     this._lastRightWallX = null;
 
-    this.maxBrickEntries = 2000000;
-    this.maxSplatParticles = 65536;
+    const initParticles = Math.max(1000, options.particleCount || 1000);
+    this.maxSplatParticles = Math.max(4096, initParticles);
+    this.maxBrickEntries = Math.min(2000000, Math.max(131072, initParticles * 64));
+
+    this.isReady = false;
+    this._initPromise = null;
+    this._modePromises = {};
+    this._shaderMods = {};
 
     this.sceneUniformsBuf = createUniformBuffer(this.device, 256, 'sceneUniforms');
     this.splatUniformsBuf = createUniformBuffer(this.device, 112, 'splatUniforms');
@@ -106,7 +117,7 @@ export class WebGPUFluidRenderer {
     this._viewProjMat = new THREE.Matrix4();
 
     this._initSamplersAndMeshes();
-    this._initPipelines();
+    this._initLayouts();
     this._createVolumeTargets(...this.gridDims);
     this.resize(this.cssWidth, this.cssHeight, this.dpr);
   }
@@ -208,12 +219,8 @@ export class WebGPUFluidRenderer {
     sphereGeo.dispose();
   }
 
-  _initPipelines() {
+  _initLayouts() {
     const d = this.device;
-
-    const splatMod = d.createShaderModule({ label: 'splatCompute', code: splatComputeWgsl });
-    const renderMod = d.createShaderModule({ label: 'volumeRender', code: volumeRenderWgsl });
-    const compMod = d.createShaderModule({ label: 'composite', code: compositeWgsl });
 
     // Compute Splat Bind Group Layouts (Brick-binned zero-atomic gather)
     this.splatBGL0 = d.createBindGroupLayout({
@@ -233,37 +240,8 @@ export class WebGPUFluidRenderer {
       ],
     });
 
-    const splatPrepPL = d.createPipelineLayout({ bindGroupLayouts: [this.splatBGL0] });
-    const splatGatherPL = d.createPipelineLayout({ bindGroupLayouts: [this.splatBGL0, this.splatOutBGL1] });
-
-    this.clearBrickCountsPipeline = d.createComputePipeline({
-      layout: splatPrepPL,
-      compute: { module: splatMod, entryPoint: 'clearBrickCounts' },
-    });
-    this.precomputeBricksPipeline = d.createComputePipeline({
-      layout: splatPrepPL,
-      compute: { module: splatMod, entryPoint: 'precomputeAndCountBricks' },
-    });
-    this.brickScanLocalPipeline = d.createComputePipeline({
-      layout: splatPrepPL,
-      compute: { module: splatMod, entryPoint: 'brickScanLocal' },
-    });
-    this.brickScanBlocksPipeline = d.createComputePipeline({
-      layout: splatPrepPL,
-      compute: { module: splatMod, entryPoint: 'brickScanBlocks' },
-    });
-    this.brickScanAddPipeline = d.createComputePipeline({
-      layout: splatPrepPL,
-      compute: { module: splatMod, entryPoint: 'brickScanAddOffsets' },
-    });
-    this.fillBrickParticlesPipeline = d.createComputePipeline({
-      layout: splatPrepPL,
-      compute: { module: splatMod, entryPoint: 'fillBrickParticles' },
-    });
-    this.splatBrickGatherPipeline = d.createComputePipeline({
-      layout: splatGatherPL,
-      compute: { module: splatMod, entryPoint: 'splatBrickGather' },
-    });
+    this.splatPrepPL = d.createPipelineLayout({ bindGroupLayouts: [this.splatBGL0] });
+    this.splatGatherPL = d.createPipelineLayout({ bindGroupLayouts: [this.splatBGL0, this.splatOutBGL1] });
 
     // Render Bind Group Layouts
     this.sceneBGL = d.createBindGroupLayout({
@@ -297,103 +275,10 @@ export class WebGPUFluidRenderer {
       ],
     });
 
-    const scenePL = d.createPipelineLayout({ bindGroupLayouts: [this.sceneBGL] });
-    const particlePL = d.createPipelineLayout({ bindGroupLayouts: [this.sceneBGL, this.particleBGL] });
-    const raymarchPL = d.createPipelineLayout({ bindGroupLayouts: [this.sceneBGL, this.raymarchBGL] });
-    const compositePL = d.createPipelineLayout({ bindGroupLayouts: [this.compositeBGL] });
-
-    const posBufferLayout = {
-      arrayStride: 12,
-      attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }],
-    };
-
-    const premulAlphaBlend = {
-      color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-      alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-    };
-
-    this.backdropPipeline = d.createRenderPipeline({
-      layout: scenePL,
-      vertex: { module: renderMod, entryPoint: 'backdropVS', buffers: [posBufferLayout] },
-      fragment: {
-        module: renderMod,
-        entryPoint: 'backdropFS',
-        targets: [{ format: this.format, blend: premulAlphaBlend }],
-      },
-      primitive: { topology: 'triangle-list', cullMode: 'none' },
-      depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
-    });
-
-    this.linePipeline = d.createRenderPipeline({
-      layout: scenePL,
-      vertex: { module: renderMod, entryPoint: 'lineVS', buffers: [posBufferLayout] },
-      fragment: {
-        module: renderMod,
-        entryPoint: 'lineFS',
-        targets: [{ format: this.format, blend: premulAlphaBlend }],
-      },
-      primitive: { topology: 'line-list' },
-      depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
-    });
-
-    this.pistonTriPipeline = d.createRenderPipeline({
-      layout: scenePL,
-      vertex: { module: renderMod, entryPoint: 'lineVS', buffers: [posBufferLayout] },
-      fragment: {
-        module: renderMod,
-        entryPoint: 'lineFS',
-        targets: [{ format: this.format, blend: premulAlphaBlend }],
-      },
-      primitive: { topology: 'triangle-list', cullMode: 'none' },
-      depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
-    });
-
-    this.particlePipeline = d.createRenderPipeline({
-      layout: particlePL,
-      vertex: {
-        module: renderMod,
-        entryPoint: 'particleVS',
-        buffers: [
-          { arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] },
-          { arrayStride: 12, attributes: [{ shaderLocation: 1, offset: 0, format: 'float32x3' }] },
-        ],
-      },
-      fragment: {
-        module: renderMod,
-        entryPoint: 'particleFS',
-        targets: [{ format: this.format }],
-      },
-      primitive: { topology: 'triangle-list', cullMode: 'back' },
-      depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
-    });
-
-    this.raymarchPipeline = d.createRenderPipeline({
-      layout: raymarchPL,
-      vertex: { module: renderMod, entryPoint: 'raymarchVS', buffers: [posBufferLayout] },
-      fragment: {
-        module: renderMod,
-        entryPoint: 'raymarchFS',
-        targets: [{
-          format: this.format,
-          blend: {
-            color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-            alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-          },
-        }],
-      },
-      primitive: { topology: 'triangle-list', cullMode: 'front' },
-    });
-
-    this.compositePipeline = d.createRenderPipeline({
-      layout: compositePL,
-      vertex: { module: compMod, entryPoint: 'compositeVS' },
-      fragment: {
-        module: compMod,
-        entryPoint: 'compositeFS',
-        targets: [{ format: this.format }],
-      },
-      primitive: { topology: 'triangle-list', cullMode: 'none' },
-    });
+    this.scenePL = d.createPipelineLayout({ bindGroupLayouts: [this.sceneBGL] });
+    this.particlePL = d.createPipelineLayout({ bindGroupLayouts: [this.sceneBGL, this.particleBGL] });
+    this.raymarchPL = d.createPipelineLayout({ bindGroupLayouts: [this.sceneBGL, this.raymarchBGL] });
+    this.compositePL = d.createPipelineLayout({ bindGroupLayouts: [this.compositeBGL] });
 
     this.objBindGroups = {};
     for (const [k, buf] of Object.entries(this.objBufs)) {
@@ -404,6 +289,323 @@ export class WebGPUFluidRenderer {
           { binding: 1, resource: { buffer: buf } },
         ],
       });
+    }
+  }
+
+  _getRenderMod() {
+    if (!this._shaderMods.render) {
+      this._shaderMods.render = this.device.createShaderModule({ label: 'volumeRender', code: volumeRenderWgsl });
+    }
+    return this._shaderMods.render;
+  }
+
+  _getSplatMod() {
+    if (!this._shaderMods.splat) {
+      this._shaderMods.splat = this.device.createShaderModule({ label: 'splatCompute', code: splatComputeWgsl });
+    }
+    return this._shaderMods.splat;
+  }
+
+  _getCompMod() {
+    if (!this._shaderMods.comp) {
+      this._shaderMods.comp = this.device.createShaderModule({ label: 'composite', code: compositeWgsl });
+    }
+    return this._shaderMods.comp;
+  }
+
+  _buildVolumetricSpecs() {
+    const splatMod = this._getSplatMod();
+    const renderMod = this._getRenderMod();
+    const compMod = this._getCompMod();
+    const posBufferLayout = {
+      arrayStride: 12,
+      attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }],
+    };
+
+    const computeSpecs = {};
+    if (!this.clearBrickCountsPipeline) {
+      computeSpecs.clearBrickCountsPipeline = {
+        label: 'clearBrickCounts',
+        layout: this.splatPrepPL,
+        compute: { module: splatMod, entryPoint: 'clearBrickCounts' },
+      };
+      computeSpecs.precomputeBricksPipeline = {
+        label: 'precomputeAndCountBricks',
+        layout: this.splatPrepPL,
+        compute: { module: splatMod, entryPoint: 'precomputeAndCountBricks' },
+      };
+      computeSpecs.brickScanLocalPipeline = {
+        label: 'brickScanLocal',
+        layout: this.splatPrepPL,
+        compute: { module: splatMod, entryPoint: 'brickScanLocal' },
+      };
+      computeSpecs.brickScanBlocksPipeline = {
+        label: 'brickScanBlocks',
+        layout: this.splatPrepPL,
+        compute: { module: splatMod, entryPoint: 'brickScanBlocks' },
+      };
+      computeSpecs.brickScanAddPipeline = {
+        label: 'brickScanAddOffsets',
+        layout: this.splatPrepPL,
+        compute: { module: splatMod, entryPoint: 'brickScanAddOffsets' },
+      };
+      computeSpecs.fillBrickParticlesPipeline = {
+        label: 'fillBrickParticles',
+        layout: this.splatPrepPL,
+        compute: { module: splatMod, entryPoint: 'fillBrickParticles' },
+      };
+      computeSpecs.splatBrickGatherPipeline = {
+        label: 'splatBrickGather',
+        layout: this.splatGatherPL,
+        compute: { module: splatMod, entryPoint: 'splatBrickGather' },
+      };
+    }
+
+    const renderSpecs = {};
+    if (!this.raymarchPipeline) {
+      renderSpecs.raymarchPipeline = {
+        label: 'raymarch',
+        layout: this.raymarchPL,
+        vertex: { module: renderMod, entryPoint: 'raymarchVS', buffers: [posBufferLayout] },
+        fragment: {
+          module: renderMod,
+          entryPoint: 'raymarchFS',
+          targets: [{
+            format: this.format,
+            blend: {
+              color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+              alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+            },
+          }],
+        },
+        primitive: { topology: 'triangle-list', cullMode: 'front' },
+      };
+    }
+    if (!this.compositePipeline) {
+      renderSpecs.compositePipeline = {
+        label: 'composite',
+        layout: this.compositePL,
+        vertex: { module: compMod, entryPoint: 'compositeVS' },
+        fragment: {
+          module: compMod,
+          entryPoint: 'compositeFS',
+          targets: [{ format: this.format }],
+        },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+      };
+    }
+    return { computeSpecs, renderSpecs };
+  }
+
+  _buildParticleSpec() {
+    if (this.particlePipeline) return {};
+    const renderMod = this._getRenderMod();
+    return {
+      particlePipeline: {
+        label: 'particle',
+        layout: this.particlePL,
+        vertex: {
+          module: renderMod,
+          entryPoint: 'particleVS',
+          buffers: [
+            { arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] },
+            { arrayStride: 12, attributes: [{ shaderLocation: 1, offset: 0, format: 'float32x3' }] },
+          ],
+        },
+        fragment: {
+          module: renderMod,
+          entryPoint: 'particleFS',
+          targets: [{ format: this.format }],
+        },
+        primitive: { topology: 'triangle-list', cullMode: 'back' },
+        depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+      },
+    };
+  }
+
+  _buildPistonSpec() {
+    if (this.pistonTriPipeline) return {};
+    const renderMod = this._getRenderMod();
+    const posBufferLayout = {
+      arrayStride: 12,
+      attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }],
+    };
+    const premulAlphaBlend = {
+      color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+      alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+    };
+    return {
+      pistonTriPipeline: {
+        label: 'pistonTri',
+        layout: this.scenePL,
+        vertex: { module: renderMod, entryPoint: 'lineVS', buffers: [posBufferLayout] },
+        fragment: {
+          module: renderMod,
+          entryPoint: 'lineFS',
+          targets: [{ format: this.format, blend: premulAlphaBlend }],
+        },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+        depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
+      },
+    };
+  }
+
+  async init(initialRenderMode = 'Volumetric', onProgress) {
+    if (this.isReady) return;
+    if (this._initPromise) return this._initPromise;
+
+    this._initPromise = (async () => {
+      const renderMod = this._getRenderMod();
+      const posBufferLayout = {
+        arrayStride: 12,
+        attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }],
+      };
+      const premulAlphaBlend = {
+        color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+        alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+      };
+
+      let computeSpecs = {};
+      const renderSpecs = {
+        backdropPipeline: {
+          label: 'backdrop',
+          layout: this.scenePL,
+          vertex: { module: renderMod, entryPoint: 'backdropVS', buffers: [posBufferLayout] },
+          fragment: {
+            module: renderMod,
+            entryPoint: 'backdropFS',
+            targets: [{ format: this.format, blend: premulAlphaBlend }],
+          },
+          primitive: { topology: 'triangle-list', cullMode: 'none' },
+          depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
+        },
+        linePipeline: {
+          label: 'line',
+          layout: this.scenePL,
+          vertex: { module: renderMod, entryPoint: 'lineVS', buffers: [posBufferLayout] },
+          fragment: {
+            module: renderMod,
+            entryPoint: 'lineFS',
+            targets: [{ format: this.format, blend: premulAlphaBlend }],
+          },
+          primitive: { topology: 'line-list' },
+          depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
+        },
+      };
+
+      if (initialRenderMode === 'Volumetric') {
+        const vol = this._buildVolumetricSpecs();
+        computeSpecs = vol.computeSpecs;
+        Object.assign(renderSpecs, vol.renderSpecs);
+      } else {
+        Object.assign(renderSpecs, this._buildParticleSpec());
+      }
+
+      const total = Object.keys(computeSpecs).length + Object.keys(renderSpecs).length;
+      let done = 0;
+      const tick = () => {
+        done += 1;
+        if (onProgress) onProgress(done, total);
+      };
+
+      const [compiledCompute, compiledRender] = await Promise.all([
+        Object.keys(computeSpecs).length > 0
+          ? createComputePipelinesAsync(this.device, computeSpecs, tick)
+          : Promise.resolve({}),
+        createRenderPipelinesAsync(this.device, renderSpecs, tick),
+      ]);
+
+      Object.assign(this, compiledCompute, compiledRender);
+      this.isReady = true;
+    })();
+
+    return this._initPromise;
+  }
+
+  async ensureModePipelines(renderMode, waveWall = false) {
+    if (!this.isReady && this._initPromise) {
+      await this._initPromise;
+    }
+    const tasks = [];
+
+    if (renderMode === 'Volumetric' && (!this.raymarchPipeline || !this.clearBrickCountsPipeline)) {
+      if (!this._modePromises.volumetric) {
+        const { computeSpecs, renderSpecs } = this._buildVolumetricSpecs();
+        this._modePromises.volumetric = Promise.all([
+          Object.keys(computeSpecs).length > 0
+            ? createComputePipelinesAsync(this.device, computeSpecs)
+            : Promise.resolve({}),
+          Object.keys(renderSpecs).length > 0
+            ? createRenderPipelinesAsync(this.device, renderSpecs)
+            : Promise.resolve({}),
+        ])
+          .then(([c, r]) => {
+            Object.assign(this, c, r);
+          })
+          .catch((err) => {
+            delete this._modePromises.volumetric;
+            throw err;
+          });
+      }
+      tasks.push(this._modePromises.volumetric);
+    } else if (renderMode !== 'Volumetric' && !this.particlePipeline) {
+      if (!this._modePromises.particles) {
+        const specs = this._buildParticleSpec();
+        this._modePromises.particles = createRenderPipelinesAsync(this.device, specs)
+          .then((r) => {
+            Object.assign(this, r);
+          })
+          .catch((err) => {
+            delete this._modePromises.particles;
+            throw err;
+          });
+      }
+      tasks.push(this._modePromises.particles);
+    }
+
+    if (waveWall && !this.pistonTriPipeline) {
+      tasks.push(this.ensurePistonPipeline());
+    }
+
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
+  }
+
+  async ensurePistonPipeline() {
+    if (this.pistonTriPipeline) return;
+    if (!this._modePromises.piston) {
+      this._modePromises.piston = createRenderPipelinesAsync(this.device, this._buildPistonSpec())
+        .then((r) => {
+          Object.assign(this, r);
+        })
+        .catch((err) => {
+          delete this._modePromises.piston;
+          throw err;
+        });
+    }
+    return this._modePromises.piston;
+  }
+
+  _ensureSplatCapacity(particleCount) {
+    const reqParticles = Math.max(4096, particleCount);
+    const reqBricks = Math.min(2000000, Math.max(131072, reqParticles * 64));
+    let grew = false;
+    if (reqParticles > this.maxSplatParticles) {
+      this.maxSplatParticles = Math.max(reqParticles, this.maxSplatParticles * 2);
+      this.splatDescsBuf?.destroy();
+      this.splatDescsBuf = createStorageBuffer(this.device, this.maxSplatParticles * 5 * 16, 0, 'splatDescs');
+      grew = true;
+    }
+    if (reqBricks > this.maxBrickEntries) {
+      this.maxBrickEntries = Math.min(2000000, Math.max(reqBricks, this.maxBrickEntries * 2));
+      this.brickParticleIdsBuf?.destroy();
+      this.brickParticleIdsBuf = createStorageBuffer(this.device, this.maxBrickEntries * 4, 0, 'brickParticleIds');
+      grew = true;
+    }
+    if (grew) {
+      this._boundSolverKinematics = null;
+      this._splatDirty = true;
     }
   }
 
@@ -600,10 +802,14 @@ export class WebGPUFluidRenderer {
         this._writeObjUniform(this.objBufs.pistonGuides, [0.220, 0.741, 0.973, 0.85], [0.5 - rightWallX, 1, 1], [rightWallX, 0, 0]);
       }
 
-      pass.setPipeline(this.pistonTriPipeline);
-      pass.setBindGroup(0, this.objBindGroups.pistonPlane);
-      pass.setVertexBuffer(0, this.pistonPlaneMesh.buffer);
-      pass.draw(this.pistonPlaneMesh.vertexCount);
+      if (this.pistonTriPipeline) {
+        pass.setPipeline(this.pistonTriPipeline);
+        pass.setBindGroup(0, this.objBindGroups.pistonPlane);
+        pass.setVertexBuffer(0, this.pistonPlaneMesh.buffer);
+        pass.draw(this.pistonPlaneMesh.vertexCount);
+      } else {
+        this.ensurePistonPipeline();
+      }
 
       pass.setPipeline(this.linePipeline);
       pass.setBindGroup(0, this.objBindGroups.pistonWire);
@@ -617,9 +823,20 @@ export class WebGPUFluidRenderer {
   }
 
   render(camera, solver, params) {
+    if (!this.isReady) return;
     const isVolumetric = params.renderMode === 'Volumetric';
+    if (isVolumetric && (!this.raymarchPipeline || !this.clearBrickCountsPipeline)) {
+      this.ensureModePipelines('Volumetric', params.waveWall);
+      return;
+    }
+    if (!isVolumetric && !this.particlePipeline) {
+      this.ensureModePipelines('Particles', params.waveWall);
+      return;
+    }
+
     const dims = VOLUMETRIC_QUALITY_PRESETS[params.volQuality] || [64, 64, 32];
     if (isVolumetric) {
+      this._ensureSplatCapacity(solver.getParticleCount());
       this.setGridDimensions(dims[0], dims[1], dims[2]);
     }
 

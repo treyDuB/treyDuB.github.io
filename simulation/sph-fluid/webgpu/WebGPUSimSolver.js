@@ -1,13 +1,19 @@
 import {
+  createComputePipelinesAsync,
   createShaderModule,
   createStorageBuffer,
   createUniformBuffer,
 } from './WebGPUContext.js';
-import commonWgsl from './wgsl/common.wgsl?raw';
+import commonCoreWgsl from './wgsl/commonCore.wgsl?raw';
+import commonMatrixWgsl from './wgsl/commonMatrix.wgsl?raw';
 import spatialHashWgsl from './wgsl/spatialHash.wgsl?raw';
-import neighborGraphWgsl from './wgsl/neighborGraph.wgsl?raw';
-import solverKernelsWgsl from './wgsl/solverKernels.wgsl?raw';
-import postStepWgsl from './wgsl/postStep.wgsl?raw';
+import neighborCommonWgsl from './wgsl/neighborCommon.wgsl?raw';
+import neighborAdaptiveWgsl from './wgsl/neighborAdaptive.wgsl?raw';
+import neighborImplicitWgsl from './wgsl/neighborImplicit.wgsl?raw';
+import solverEnergyWgsl from './wgsl/solverEnergy.wgsl?raw';
+import solverPcgWgsl from './wgsl/solverPcg.wgsl?raw';
+import postStepMainWgsl from './wgsl/postStepMain.wgsl?raw';
+import mouseForceWgsl from './wgsl/mouseForce.wgsl?raw';
 
 export const ENGINE_MODE = {
   IMPLICIT: 0,
@@ -186,17 +192,20 @@ export class WebGPUSimSolver {
       });
     }
 
-    this._initPipelines();
+    this.pipelines = {};
+    this._shaderMods = {};
+    this._enginePromises = {};
+    this._mouseForcePromise = null;
+    this._initPromise = null;
+    this.isReady = false;
+    this._engineSwitching = false;
+
+    this._initLayouts();
     this.setParticlePreset(options.presetKey || '1k (10×10×10)');
   }
 
-  _initPipelines() {
+  _initLayouts() {
     const d = this.device;
-
-    const spatialMod = createShaderModule(d, commonWgsl, spatialHashWgsl, 'spatialHash');
-    const neighborMod = createShaderModule(d, commonWgsl, neighborGraphWgsl, 'neighborGraph');
-    const solverMod = createShaderModule(d, commonWgsl, solverKernelsWgsl, 'solverKernels');
-    const postMod = createShaderModule(d, commonWgsl, postStepWgsl, 'postStep');
 
     const storageEntry = (binding, type = 'storage') => ({
       binding,
@@ -219,7 +228,7 @@ export class WebGPUSimSolver {
         uniformEntry(5),
       ],
     });
-    const spatialPL = d.createPipelineLayout({ bindGroupLayouts: [this.spatialBGL] });
+    this.spatialPL = d.createPipelineLayout({ bindGroupLayouts: [this.spatialBGL] });
 
     this.neighborBGL = d.createBindGroupLayout({
       entries: [
@@ -233,7 +242,7 @@ export class WebGPUSimSolver {
         storageEntry(7),
       ],
     });
-    const neighborPL = d.createPipelineLayout({ bindGroupLayouts: [this.neighborBGL] });
+    this.neighborPL = d.createPipelineLayout({ bindGroupLayouts: [this.neighborBGL] });
 
     this.solverBGL = d.createBindGroupLayout({
       entries: [
@@ -250,7 +259,7 @@ export class WebGPUSimSolver {
     this.solverModeBGL = d.createBindGroupLayout({
       entries: [uniformEntry(0)],
     });
-    const solverPL = d.createPipelineLayout({ bindGroupLayouts: [this.solverBGL, this.solverModeBGL] });
+    this.solverPL = d.createPipelineLayout({ bindGroupLayouts: [this.solverBGL, this.solverModeBGL] });
 
     this.postBGL = d.createBindGroupLayout({
       entries: [
@@ -264,54 +273,7 @@ export class WebGPUSimSolver {
         storageEntry(7),
       ],
     });
-    const postPL = d.createPipelineLayout({ bindGroupLayouts: [this.postBGL] });
-
-    const makeCP = (layout, module, entryPoint) =>
-      d.createComputePipeline({
-        label: entryPoint,
-        layout,
-        compute: { module, entryPoint },
-      });
-
-    this.pipelines = {
-      clearCells: makeCP(spatialPL, spatialMod, 'clearCells'),
-      prepSubstepAndCountCells: makeCP(spatialPL, spatialMod, 'prepSubstepAndCountCells'),
-      blellochScanLocal: makeCP(spatialPL, spatialMod, 'blellochScanLocal'),
-      blellochScanBlocks: makeCP(spatialPL, spatialMod, 'blellochScanBlocks'),
-      blellochAddOffsets: makeCP(spatialPL, spatialMod, 'blellochAddOffsets'),
-      scatterSortedIndices: makeCP(spatialPL, spatialMod, 'scatterSortedIndices'),
-      reorderParticles: makeCP(spatialPL, spatialMod, 'reorderParticles'),
-
-      countAndDensity: makeCP(neighborPL, neighborMod, 'countAndDensity'),
-      countAdaptiveNeighbors: makeCP(neighborPL, neighborMod, 'countAdaptiveNeighbors'),
-      fillAndSortCSR: makeCP(neighborPL, neighborMod, 'fillAndSortCSR'),
-      precomputeEdgesImplicit: makeCP(neighborPL, neighborMod, 'precomputeEdgesImplicit'),
-      precomputeEdgesMLS: makeCP(neighborPL, neighborMod, 'precomputeEdgesMLS'),
-      populateTransposeEdges: makeCP(neighborPL, neighborMod, 'populateTransposeEdges'),
-      computeStaticDiagH: makeCP(neighborPL, neighborMod, 'computeStaticDiagH'),
-
-      evalWallInertia: makeCP(solverPL, solverMod, 'evalWallInertia'),
-      evalIncompViscEnergy: makeCP(solverPL, solverMod, 'evalIncompViscEnergy'),
-      evalGradGather: makeCP(solverPL, solverMod, 'evalGradGather'),
-      finalizeEnergy: makeCP(solverPL, solverMod, 'finalizeEnergy'),
-      pcgSetupAndInit: makeCP(solverPL, solverMod, 'pcgSetupAndInit'),
-      finalizePcgInit: makeCP(solverPL, solverMod, 'finalizePcgInit'),
-      spmvPass1: makeCP(solverPL, solverMod, 'spmvPass1'),
-      spmvPass2AndDot: makeCP(solverPL, solverMod, 'spmvPass2AndDot'),
-      finalizePcgAlpha: makeCP(solverPL, solverMod, 'finalizePcgAlpha'),
-      pcgUpdateRZ: makeCP(solverPL, solverMod, 'pcgUpdateRZ'),
-      finalizePcgBeta: makeCP(solverPL, solverMod, 'finalizePcgBeta'),
-      pcgUpdateP: makeCP(solverPL, solverMod, 'pcgUpdateP'),
-      newtonCheckStep: makeCP(solverPL, solverMod, 'newtonCheckStep'),
-      finalizeNewtonCheck: makeCP(solverPL, solverMod, 'finalizeNewtonCheck'),
-      axpyTrial: makeCP(solverPL, solverMod, 'axpyTrial'),
-      lsCheckAccept: makeCP(solverPL, solverMod, 'lsCheckAccept'),
-      lsCommitOrStop: makeCP(solverPL, solverMod, 'lsCommitOrStop'),
-
-      evalFinalDx: makeCP(postPL, postMod, 'evalFinalDx'),
-      updateDeformationAndVelocity: makeCP(postPL, postMod, 'updateDeformationAndVelocity'),
-      applyMouseForce: makeCP(postPL, postMod, 'applyMouseForce'),
-    };
+    this.postPL = d.createPipelineLayout({ bindGroupLayouts: [this.postBGL] });
 
     this.bgModePosGrad = d.createBindGroup({
       layout: this.solverModeBGL,
@@ -325,6 +287,171 @@ export class WebGPUSimSolver {
       layout: this.solverModeBGL,
       entries: [{ binding: 0, resource: { buffer: this.evalModeTrialNoGradBuf } }],
     });
+  }
+
+  _getNeighborAdaptiveMod() {
+    if (!this._shaderMods.neighborAdaptive) {
+      this._shaderMods.neighborAdaptive = createShaderModule(
+        this.device,
+        `${commonCoreWgsl}\n${commonMatrixWgsl}`,
+        neighborAdaptiveWgsl,
+        'neighborAdaptive'
+      );
+    }
+    return this._shaderMods.neighborAdaptive;
+  }
+
+  _getNeighborImplicitMod() {
+    if (!this._shaderMods.neighborImplicit) {
+      this._shaderMods.neighborImplicit = createShaderModule(
+        this.device,
+        `${commonCoreWgsl}\n${commonMatrixWgsl}`,
+        neighborImplicitWgsl,
+        'neighborImplicit'
+      );
+    }
+    return this._shaderMods.neighborImplicit;
+  }
+
+  _buildEnginePipelineSpecs(engineMode) {
+    const specs = {};
+    if (engineMode === ENGINE_MODE.IMPLICIT) {
+      if (!this.pipelines.precomputeEdgesImplicit) {
+        const mod = this._getNeighborImplicitMod();
+        specs.precomputeEdgesImplicit = {
+          label: 'precomputeEdgesImplicit',
+          layout: this.neighborPL,
+          compute: { module: mod, entryPoint: 'precomputeEdgesImplicit' },
+        };
+      }
+    } else {
+      const mod = this._getNeighborAdaptiveMod();
+      if (engineMode === ENGINE_MODE.ADAPTIVE_MLS && !this.pipelines.countAdaptiveNeighbors) {
+        specs.countAdaptiveNeighbors = {
+          label: 'countAdaptiveNeighbors',
+          layout: this.neighborPL,
+          compute: { module: mod, entryPoint: 'countAdaptiveNeighbors' },
+        };
+      }
+      if (!this.pipelines.precomputeEdgesMLS) {
+        specs.precomputeEdgesMLS = {
+          label: 'precomputeEdgesMLS',
+          layout: this.neighborPL,
+          compute: { module: mod, entryPoint: 'precomputeEdgesMLS' },
+        };
+      }
+    }
+    return specs;
+  }
+
+  async init(onProgress) {
+    if (this.isReady) return;
+    if (this._initPromise) return this._initPromise;
+
+    this._initPromise = (async () => {
+      const d = this.device;
+      const spatialMod = createShaderModule(d, commonCoreWgsl, spatialHashWgsl, 'spatialHash');
+      const neighborCommonMod = createShaderModule(d, commonCoreWgsl, neighborCommonWgsl, 'neighborCommon');
+      const solverEnergyMod = createShaderModule(d, commonCoreWgsl, solverEnergyWgsl, 'solverEnergy');
+      const solverPcgMod = createShaderModule(d, commonCoreWgsl, solverPcgWgsl, 'solverPcg');
+      const postMainMod = createShaderModule(
+        d,
+        `${commonCoreWgsl}\n${commonMatrixWgsl}`,
+        postStepMainWgsl,
+        'postStepMain'
+      );
+
+      const cp = (layout, module, entryPoint) => ({
+        label: entryPoint,
+        layout,
+        compute: { module, entryPoint },
+      });
+
+      const specs = {
+        clearCells: cp(this.spatialPL, spatialMod, 'clearCells'),
+        prepSubstepAndCountCells: cp(this.spatialPL, spatialMod, 'prepSubstepAndCountCells'),
+        blellochScanLocal: cp(this.spatialPL, spatialMod, 'blellochScanLocal'),
+        blellochScanBlocks: cp(this.spatialPL, spatialMod, 'blellochScanBlocks'),
+        blellochAddOffsets: cp(this.spatialPL, spatialMod, 'blellochAddOffsets'),
+        scatterSortedIndices: cp(this.spatialPL, spatialMod, 'scatterSortedIndices'),
+        reorderParticles: cp(this.spatialPL, spatialMod, 'reorderParticles'),
+
+        countAndDensity: cp(this.neighborPL, neighborCommonMod, 'countAndDensity'),
+        fillAndSortCSR: cp(this.neighborPL, neighborCommonMod, 'fillAndSortCSR'),
+        populateTransposeEdges: cp(this.neighborPL, neighborCommonMod, 'populateTransposeEdges'),
+        computeStaticDiagH: cp(this.neighborPL, neighborCommonMod, 'computeStaticDiagH'),
+
+        evalWallInertia: cp(this.solverPL, solverEnergyMod, 'evalWallInertia'),
+        evalIncompViscEnergy: cp(this.solverPL, solverEnergyMod, 'evalIncompViscEnergy'),
+        evalGradGather: cp(this.solverPL, solverEnergyMod, 'evalGradGather'),
+        finalizeEnergy: cp(this.solverPL, solverEnergyMod, 'finalizeEnergy'),
+
+        pcgSetupAndInit: cp(this.solverPL, solverPcgMod, 'pcgSetupAndInit'),
+        finalizePcgInit: cp(this.solverPL, solverPcgMod, 'finalizePcgInit'),
+        spmvPass1: cp(this.solverPL, solverPcgMod, 'spmvPass1'),
+        spmvPass2AndDot: cp(this.solverPL, solverPcgMod, 'spmvPass2AndDot'),
+        pcgUpdateRZ: cp(this.solverPL, solverPcgMod, 'pcgUpdateRZ'),
+        pcgUpdateP: cp(this.solverPL, solverPcgMod, 'pcgUpdateP'),
+        newtonCheckStep: cp(this.solverPL, solverPcgMod, 'newtonCheckStep'),
+        finalizeNewtonCheck: cp(this.solverPL, solverPcgMod, 'finalizeNewtonCheck'),
+        lsCheckAccept: cp(this.solverPL, solverPcgMod, 'lsCheckAccept'),
+        lsCommitOrStop: cp(this.solverPL, solverPcgMod, 'lsCommitOrStop'),
+
+        evalFinalDx: cp(this.postPL, postMainMod, 'evalFinalDx'),
+        updateDeformationAndVelocity: cp(this.postPL, postMainMod, 'updateDeformationAndVelocity'),
+        ...this._buildEnginePipelineSpecs(this.engineMode),
+      };
+
+      const compiled = await createComputePipelinesAsync(d, specs, onProgress);
+      Object.assign(this.pipelines, compiled);
+      this.isReady = true;
+    })();
+
+    return this._initPromise;
+  }
+
+  async ensureEnginePipelines(engineMode) {
+    if (!this.isReady && this._initPromise) {
+      await this._initPromise;
+    }
+    const specs = this._buildEnginePipelineSpecs(engineMode);
+    const keys = Object.keys(specs);
+    if (keys.length === 0) return;
+
+    const cacheKey = `mode_${engineMode}`;
+    if (!this._enginePromises[cacheKey]) {
+      this._enginePromises[cacheKey] = createComputePipelinesAsync(this.device, specs)
+        .then((compiled) => {
+          Object.assign(this.pipelines, compiled);
+        })
+        .catch((err) => {
+          delete this._enginePromises[cacheKey];
+          throw err;
+        });
+    }
+    return this._enginePromises[cacheKey];
+  }
+
+  async ensureMouseForcePipeline() {
+    if (this.pipelines.applyMouseForce) return;
+    if (!this._mouseForcePromise) {
+      const mod = createShaderModule(this.device, commonCoreWgsl, mouseForceWgsl, 'mouseForce');
+      this._mouseForcePromise = createComputePipelinesAsync(this.device, {
+        applyMouseForce: {
+          label: 'applyMouseForce',
+          layout: this.postPL,
+          compute: { module: mod, entryPoint: 'applyMouseForce' },
+        },
+      })
+        .then((compiled) => {
+          Object.assign(this.pipelines, compiled);
+        })
+        .catch((err) => {
+          this._mouseForcePromise = null;
+          throw err;
+        });
+    }
+    return this._mouseForcePromise;
   }
 
   _allocateParticleBuffers() {
@@ -517,14 +644,23 @@ export class WebGPUSimSolver {
     this.simVersion++;
   }
 
-  setEngine(engineName) {
-    if (engineName === 'Implicit SPH') {
-      this.engineMode = ENGINE_MODE.IMPLICIT;
-    } else if (engineName === 'Fixed-Radius MLS-SPH') {
-      this.engineMode = ENGINE_MODE.FIXED_MLS;
-    } else {
-      this.engineMode = ENGINE_MODE.ADAPTIVE_MLS;
+  async setEngine(engineName) {
+    const nextMode =
+      engineName === 'Implicit SPH'
+        ? ENGINE_MODE.IMPLICIT
+        : engineName === 'Fixed-Radius MLS-SPH'
+          ? ENGINE_MODE.FIXED_MLS
+          : ENGINE_MODE.ADAPTIVE_MLS;
+
+    if (this.isReady && Object.keys(this._buildEnginePipelineSpecs(nextMode)).length > 0) {
+      this._engineSwitching = true;
+      try {
+        await this.ensureEnginePipelines(nextMode);
+      } finally {
+        this._engineSwitching = false;
+      }
     }
+    this.engineMode = nextMode;
     this.simVersion++;
   }
 
@@ -702,6 +838,11 @@ export class WebGPUSimSolver {
   }
 
   step(dt, substeps = 1) {
+    if (!this.isReady || this._engineSwitching) return;
+    if (this.engineMode === ENGINE_MODE.IMPLICIT && !this.pipelines.precomputeEdgesImplicit) return;
+    if (this.engineMode !== ENGINE_MODE.IMPLICIT && !this.pipelines.precomputeEdgesMLS) return;
+    if (this.engineMode === ENGINE_MODE.ADAPTIVE_MLS && !this.pipelines.countAdaptiveNeighbors) return;
+
     const nSubs = Math.max(1, substeps | 0);
     const subDt = dt / nSubs;
     const margin = 1e-4;
@@ -891,6 +1032,15 @@ export class WebGPUSimSolver {
   }
 
   applyMouseForce(ox, oy, oz, dx, dy, dz, vx, vy, vz) {
+    if (!this.isReady) return;
+    if (!this.pipelines.applyMouseForce) {
+      this.ensureMouseForcePipeline().then(() => {
+        if (this.pipelines.applyMouseForce) {
+          this.applyMouseForce(ox, oy, oz, dx, dy, dz, vx, vy, vz);
+        }
+      });
+      return;
+    }
     this._uploadParams(0.016, this.waveWall.rightBoundX, [ox, oy, oz, dx, dy, dz, vx, vy, vz]);
     const encoder = this.device.createCommandEncoder({ label: 'mouseForce' });
     const pass = encoder.beginComputePass();

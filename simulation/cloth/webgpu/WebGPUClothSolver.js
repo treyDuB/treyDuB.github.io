@@ -1,5 +1,6 @@
 import {
   createBufferWithData,
+  createComputePipelinesAsync,
   createShaderModule,
   createStorageBuffer,
   createUniformBuffer,
@@ -9,15 +10,22 @@ import {
   applyCornerVelocities,
   buildClothScene,
   buildProgressiveHierarchy,
+  packTwistDBCTargets4,
   updateHangingClothTargetAngle,
 } from './ClothMeshBuilder.js';
-import commonWgsl from './wgsl/common.wgsl?raw';
-import elementKernelsWgsl from './wgsl/elementKernels.wgsl?raw';
-import contactBroadphaseWgsl from './wgsl/contactAndBroadphase.wgsl?raw';
+import commonBaseWgsl from './wgsl/commonBase.wgsl?raw';
+import commonContactWgsl from './wgsl/commonContact.wgsl?raw';
+import commonJacobiWgsl from './wgsl/commonJacobi.wgsl?raw';
+import membraneElemWgsl from './wgsl/membraneElementKernels.wgsl?raw';
+import hingeElemWgsl from './wgsl/hingeElementKernels.wgsl?raw';
+import cubeEdgeWgsl from './wgsl/cubeEdgeKernels.wgsl?raw';
+import contactCoreWgsl from './wgsl/contactCoreKernels.wgsl?raw';
+import cubeCcdWgsl from './wgsl/cubeCcdKernels.wgsl?raw';
+import selfCollisionWgsl from './wgsl/selfCollisionKernels.wgsl?raw';
 import vertexSolverWgsl from './wgsl/vertexSolverKernels.wgsl?raw';
 import progressiveInverseWgsl from './wgsl/progressiveAndInverse.wgsl?raw';
 
-const MAX_ACTIVE_PAIRS = 2048;
+const MAX_ACTIVE_PAIRS = 4096;
 const MAX_LINE_SEARCH = 16;
 const PCG_CHUNK_ITERS = 64;
 const NEWTON_CHUNK_ITERS = 2;
@@ -118,6 +126,7 @@ export class WebGPUClothSolver {
       initVelX: 0.0,
       initVelY: 0.0,
       initVelZ: 0.0,
+      twistRate: 1.5,
     };
 
     this.stats = {
@@ -196,17 +205,24 @@ export class WebGPUClothSolver {
     this.onGpuStepComplete = null;
     this.onAsyncStats = null;
     this.onInverseRolloutStep = null;
-    this._initPipelines();
+    this.requestedHierarchyLevels = 2;
+    this.pipelines = {};
+    this.piPipelines = {};
+    this.mergePipeline = null;
+    this.isReady = false;
+    this._initPromise = null;
+    this._lazyPromises = {};
+    this._initLayoutsAndBuffers();
   }
 
   get isBusy() {
     return this._gpuInFlight;
   }
 
-  _initPipelines() {
+  _initLayoutsAndBuffers() {
     const d = this.device;
 
-    // 1. Solver pipelines (group 0 = solver buffers, group 1 = evalMode uniform)
+    // 1. Solver bind group layouts (group 0 = solver buffers, group 1 = evalMode uniform)
     this.bg0SolverLayout = d.createBindGroupLayout({
       label: 'clothSolverBG0',
       entries: [
@@ -224,54 +240,9 @@ export class WebGPUClothSolver {
       label: 'clothEvalModeBG1',
       entries: [{ binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } }],
     });
-    const solverLayout = d.createPipelineLayout({ bindGroupLayouts: [this.bg0SolverLayout, this.bg1ModeLayout] });
+    this.solverLayout = d.createPipelineLayout({ bindGroupLayouts: [this.bg0SolverLayout, this.bg1ModeLayout] });
 
-    const elemMod = createShaderModule(d, commonWgsl, elementKernelsWgsl, 'clothElementKernels');
-    const conMod = createShaderModule(d, commonWgsl, contactBroadphaseWgsl, 'clothContactKernels');
-    const vertMod = createShaderModule(d, commonWgsl, vertexSolverWgsl, 'clothVertexSolverKernels');
-
-    const cp = (mod, entry) =>
-      d.createComputePipeline({ label: entry, layout: solverLayout, compute: { module: mod, entryPoint: entry } });
-
-    this.pipelines = {
-      evalTriangles: cp(elemMod, 'evalTriangles'),
-      evalHinges: cp(elemMod, 'evalHinges'),
-      evalClothEdges: cp(elemMod, 'evalClothEdges'),
-
-      clearSelfPairs: cp(conMod, 'clearSelfPairs'),
-      findSelfPTPairs: cp(conMod, 'findSelfPTPairs'),
-      findSelfEEPairs: cp(conMod, 'findSelfEEPairs'),
-      finalizeSelfPairCount: cp(conMod, 'finalizeSelfPairCount'),
-      evalSelfPairs: cp(conMod, 'evalSelfPairs'),
-      updateFrictionContacts: cp(conMod, 'updateFrictionContacts'),
-      ccdVertices: cp(conMod, 'ccdVertices'),
-      ccdCubePT: cp(conMod, 'ccdCubePT'),
-      ccdCubeEE: cp(conMod, 'ccdCubeEE'),
-      ccdSelfPT: cp(conMod, 'ccdSelfPT'),
-      ccdSelfEE: cp(conMod, 'ccdSelfEE'),
-
-      evalVertices: cp(vertMod, 'evalVertices'),
-      finalizeEnergy: cp(vertMod, 'finalizeEnergy'),
-      updateDbcSatisfaction: cp(vertMod, 'updateDbcSatisfaction'),
-      checkAllDbcSatisfied: cp(vertMod, 'checkAllDbcSatisfied'),
-      pcgInit: cp(vertMod, 'pcgInit'),
-      finalizePcgInit: cp(vertMod, 'finalizePcgInit'),
-      spmvCloth: cp(vertMod, 'spmvCloth'),
-      pcgComputeAlpha: cp(vertMod, 'pcgComputeAlpha'),
-      pcgUpdateRZ: cp(vertMod, 'pcgUpdateRZ'),
-      pcgComputeBeta: cp(vertMod, 'pcgComputeBeta'),
-      pcgUpdateP: cp(vertMod, 'pcgUpdateP'),
-      newtonCheckStep: cp(vertMod, 'newtonCheckStep'),
-      finalizeNewtonCheck: cp(vertMod, 'finalizeNewtonCheck'),
-      finalizeCCDAlpha: cp(vertMod, 'finalizeCCDAlpha'),
-      buildTrialPositions: cp(vertMod, 'buildTrialPositions'),
-      lsCheckAccept: cp(vertMod, 'lsCheckAccept'),
-      lsCommitOrEscalate: cp(vertMod, 'lsCommitOrEscalate'),
-      prepStepKinematics: cp(vertMod, 'prepStepKinematics'),
-      finalizeStepVelocities: cp(vertMod, 'finalizeStepVelocities'),
-    };
-
-    // 2. Progressive / Inverse pipelines
+    // 2. Progressive / Inverse bind group layout
     this.bgProlongLayout = d.createBindGroupLayout({
       label: 'clothProlongBG',
       entries: [
@@ -286,26 +257,9 @@ export class WebGPUClothSolver {
         { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
       ],
     });
-    const piLayout = d.createPipelineLayout({ bindGroupLayouts: [this.bgProlongLayout] });
-    const piMod = createShaderModule(d, '', progressiveInverseWgsl, 'clothProgressiveInverse');
-    const pip = (entry) =>
-      d.createComputePipeline({ label: entry, layout: piLayout, compute: { module: piMod, entryPoint: entry } });
+    this.piLayout = d.createPipelineLayout({ bindGroupLayouts: [this.bgProlongLayout] });
 
-    this.piPipelines = {
-      prolongateVec: pip('prolongateVec'),
-      restrictVecAccum: pip('restrictVecAccum'),
-      restrictProxyDiagH: pip('restrictProxyDiagH'),
-      reduceProxyPAp: pip('reduceProxyPAp'),
-      velProBuildTildeX: pip('velProBuildTildeX'),
-      buildSensitivityRHS: pip('buildSensitivityRHS'),
-      commitSensitivityCol: pip('commitSensitivityCol'),
-      prolongateSensCol: pip('prolongateSensCol'),
-      zeroCoarseSlice: pip('zeroCoarseSlice'),
-      initSensConditions: pip('initSensConditions'),
-      evalTargetObjective: pip('evalTargetObjective'),
-    };
-
-    // 3. Proxy energy merge pipeline
+    // 3. Proxy energy merge bind group layout
     this.bgMergeLayout = d.createBindGroupLayout({
       label: 'clothProxyMergeBG',
       entries: [
@@ -314,12 +268,7 @@ export class WebGPUClothSolver {
         { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
       ],
     });
-    const mergeMod = createShaderModule(d, '', PROXY_MERGE_WGSL, 'clothProxyMerge');
-    this.mergePipeline = d.createComputePipeline({
-      label: 'mergeProxyEnergy',
-      layout: d.createPipelineLayout({ bindGroupLayouts: [this.bgMergeLayout] }),
-      compute: { module: mergeMod, entryPoint: 'mergeProxyEnergy' },
-    });
+    this.mergeLayout = d.createPipelineLayout({ bindGroupLayouts: [this.bgMergeLayout] });
 
     // Shared EvalMode uniform buffers
     const makeModeBuf = (cGrad, cHess, projPD, isTrial, eTgt, guard, customScale = 0.0) => {
@@ -394,6 +343,176 @@ export class WebGPUClothSolver {
     }
   }
 
+  async initPipelines(onProgress) {
+    if (this.isReady) return;
+    if (this._initPromise) return this._initPromise;
+
+    this._initPromise = (async () => {
+      const d = this.device;
+      const memMod = createShaderModule(d, `${commonBaseWgsl}\n${commonContactWgsl}`, membraneElemWgsl, 'clothMembraneKernels');
+      const hingeMod = createShaderModule(d, `${commonBaseWgsl}\n${commonJacobiWgsl}`, hingeElemWgsl, 'clothHingeKernels');
+      const conCoreMod = createShaderModule(d, commonBaseWgsl, contactCoreWgsl, 'clothContactCore');
+      const vertMod = createShaderModule(d, commonBaseWgsl, vertexSolverWgsl, 'clothVertexSolverKernels');
+
+      const cp = (mod, entry) => ({
+        label: entry,
+        layout: this.solverLayout,
+        compute: { module: mod, entryPoint: entry },
+      });
+
+      const specs = {
+        evalTriangles: cp(memMod, 'evalTriangles'),
+        evalHinges: cp(hingeMod, 'evalHinges'),
+        updateFrictionContacts: cp(conCoreMod, 'updateFrictionContacts'),
+        ccdVertices: cp(conCoreMod, 'ccdVertices'),
+
+        evalVertices: cp(vertMod, 'evalVertices'),
+        finalizeEnergy: cp(vertMod, 'finalizeEnergy'),
+        updateDbcSatisfaction: cp(vertMod, 'updateDbcSatisfaction'),
+        checkAllDbcSatisfied: cp(vertMod, 'checkAllDbcSatisfied'),
+        pcgInit: cp(vertMod, 'pcgInit'),
+        finalizePcgInit: cp(vertMod, 'finalizePcgInit'),
+        spmvCloth: cp(vertMod, 'spmvCloth'),
+        pcgComputeAlpha: cp(vertMod, 'pcgComputeAlpha'),
+        pcgUpdateRZ: cp(vertMod, 'pcgUpdateRZ'),
+        pcgComputeBeta: cp(vertMod, 'pcgComputeBeta'),
+        pcgUpdateP: cp(vertMod, 'pcgUpdateP'),
+        newtonCheckStep: cp(vertMod, 'newtonCheckStep'),
+        finalizeNewtonCheck: cp(vertMod, 'finalizeNewtonCheck'),
+        finalizeCCDAlpha: cp(vertMod, 'finalizeCCDAlpha'),
+        buildTrialPositions: cp(vertMod, 'buildTrialPositions'),
+        lsCheckAccept: cp(vertMod, 'lsCheckAccept'),
+        lsCommitOrEscalate: cp(vertMod, 'lsCommitOrEscalate'),
+        prepStepKinematics: cp(vertMod, 'prepStepKinematics'),
+        finalizeStepVelocities: cp(vertMod, 'finalizeStepVelocities'),
+      };
+
+      const compiled = await createComputePipelinesAsync(d, specs, onProgress);
+      Object.assign(this.pipelines, compiled);
+      this.isReady = true;
+    })();
+
+    return this._initPromise;
+  }
+
+  async ensureCubePipelines() {
+    if (this.pipelines.evalClothEdges && this.pipelines.ccdCubePT && this.pipelines.ccdCubeEE) return;
+    if (!this._lazyPromises.cube) {
+      const d = this.device;
+      const edgeMod = createShaderModule(d, `${commonBaseWgsl}\n${commonContactWgsl}`, cubeEdgeWgsl, 'clothCubeEdge');
+      const ccdMod = createShaderModule(d, `${commonBaseWgsl}\n${commonContactWgsl}`, cubeCcdWgsl, 'clothCubeCcd');
+      const cp = (mod, entry) => ({
+        label: entry,
+        layout: this.solverLayout,
+        compute: { module: mod, entryPoint: entry },
+      });
+      this._lazyPromises.cube = createComputePipelinesAsync(d, {
+        evalClothEdges: cp(edgeMod, 'evalClothEdges'),
+        ccdCubePT: cp(ccdMod, 'ccdCubePT'),
+        ccdCubeEE: cp(ccdMod, 'ccdCubeEE'),
+      })
+        .then((compiled) => {
+          Object.assign(this.pipelines, compiled);
+        })
+        .catch((err) => {
+          delete this._lazyPromises.cube;
+          throw err;
+        });
+    }
+    return this._lazyPromises.cube;
+  }
+
+  async ensureSelfCollisionPipelines() {
+    if (this.pipelines.evalSelfPairs && this.pipelines.ccdSelfPT && this.pipelines.ccdSelfEE) return;
+    if (!this._lazyPromises.selfCol) {
+      const d = this.device;
+      const scMod = createShaderModule(
+        d,
+        `${commonBaseWgsl}\n${commonContactWgsl}\n${commonJacobiWgsl}`,
+        selfCollisionWgsl,
+        'clothSelfCollision'
+      );
+      const cp = (entry) => ({
+        label: entry,
+        layout: this.solverLayout,
+        compute: { module: scMod, entryPoint: entry },
+      });
+      this._lazyPromises.selfCol = createComputePipelinesAsync(d, {
+        clearSelfPairs: cp('clearSelfPairs'),
+        findSelfPTPairs: cp('findSelfPTPairs'),
+        findSelfEEPairs: cp('findSelfEEPairs'),
+        finalizeSelfPairCount: cp('finalizeSelfPairCount'),
+        evalSelfPairs: cp('evalSelfPairs'),
+        ccdSelfPT: cp('ccdSelfPT'),
+        ccdSelfEE: cp('ccdSelfEE'),
+      })
+        .then((compiled) => {
+          Object.assign(this.pipelines, compiled);
+        })
+        .catch((err) => {
+          delete this._lazyPromises.selfCol;
+          throw err;
+        });
+    }
+    return this._lazyPromises.selfCol;
+  }
+
+  async ensureProgressiveInversePipelines() {
+    if (this.mergePipeline && this.piPipelines.prolongateVec && this.piPipelines.evalTargetObjective) return;
+    if (!this._lazyPromises.pi) {
+      const d = this.device;
+      const piMod = createShaderModule(d, '', progressiveInverseWgsl, 'clothProgressiveInverse');
+      const mergeMod = createShaderModule(d, '', PROXY_MERGE_WGSL, 'clothProxyMerge');
+      const pip = (entry) => ({
+        label: entry,
+        layout: this.piLayout,
+        compute: { module: piMod, entryPoint: entry },
+      });
+      const specs = {
+        prolongateVec: pip('prolongateVec'),
+        restrictVecAccum: pip('restrictVecAccum'),
+        restrictProxyDiagH: pip('restrictProxyDiagH'),
+        reduceProxyPAp: pip('reduceProxyPAp'),
+        velProBuildTildeX: pip('velProBuildTildeX'),
+        buildSensitivityRHS: pip('buildSensitivityRHS'),
+        commitSensitivityCol: pip('commitSensitivityCol'),
+        prolongateSensCol: pip('prolongateSensCol'),
+        zeroCoarseSlice: pip('zeroCoarseSlice'),
+        initSensConditions: pip('initSensConditions'),
+        evalTargetObjective: pip('evalTargetObjective'),
+        mergeProxyEnergy: {
+          label: 'mergeProxyEnergy',
+          layout: this.mergeLayout,
+          compute: { module: mergeMod, entryPoint: 'mergeProxyEnergy' },
+        },
+      };
+      this._lazyPromises.pi = createComputePipelinesAsync(d, specs)
+        .then(({ mergeProxyEnergy, ...piCompiled }) => {
+          Object.assign(this.piPipelines, piCompiled);
+          this.mergePipeline = mergeProxyEnergy;
+        })
+        .catch((err) => {
+          delete this._lazyPromises.pi;
+          throw err;
+        });
+    }
+    return this._lazyPromises.pi;
+  }
+
+  async ensureActiveFeatures() {
+    const fineLvl = this.levels[this.finestLevel];
+    const tasks = [];
+    if (fineLvl?.state?.cube?.enabled) {
+      tasks.push(this.ensureCubePipelines());
+    }
+    if ((this.energyMask & (1 << 6)) !== 0 && this.runtimeParams.enableSelfCollision) {
+      tasks.push(this.ensureSelfCollisionPipelines());
+    }
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
+  }
+
   _destroyLevelBuffers() {
     this._sceneEpoch += 1;
     this._gpuInFlight = false;
@@ -436,7 +555,7 @@ export class WebGPUClothSolver {
     this.levels = [];
   }
 
-  _createLevelGpuResources(lvlData, fineData) {
+  _createLevelGpuResources(lvlData, fineData, { allocateProlong = false, allocateSensitivity = false } = {}) {
     const d = this.device;
     const st = lvlData.state;
     const nV = st.numVertices;
@@ -578,42 +697,56 @@ export class WebGPUClothSolver {
       ],
     });
 
-    // Prolongation buffers
+    // Prolongation & Sensitivity buffers (allocated only when PD or Inverse Opt is requested)
     const pFin = lvlData.pToFinest;
     const pNext = lvlData.pToNextFiner;
-    const u32List = [
-      pFin.fineParentIndices,
-      pFin.coarseChildOffsets,
-      pFin.coarseChildIndices,
-      fineData.targetIndices,
-      pNext ? pNext.fineParentIndices : new Uint32Array(0),
-    ];
-    let puOff = 0;
-    const puOffsets = [];
-    for (const a of u32List) { puOffsets.push(puOff); puOff += a.length; }
-    const pU32 = new Uint32Array(Math.max(4, puOff));
-    u32List.forEach((a, i) => pU32.set(a, puOffsets[i]));
-    const pDataU32Buf = createBufferWithData(d, pU32, GPUBufferUsage.STORAGE, `pDataU32_L${lvlData.level}`);
+    let puOffsets = null;
+    let pfOffsets = null;
+    let pDataU32Buf = null;
+    let pDataF32Buf = null;
+    let gPosBuf = null;
+    let gVelBuf = null;
+    let miscBuf = null;
 
-    const tgtPos4 = packVec3ToVec4(fineData.targetPositions, fineData.targetIndices.length);
-    const f32List = [
-      pFin.fineParentWeights,
-      pFin.coarseChildWeights,
-      tgtPos4,
-      pNext ? pNext.fineParentWeights : new Float32Array(0),
-    ];
-    let pfOff = 0;
-    const pfOffsets = [];
-    for (const a of f32List) { pfOffsets.push(pfOff); pfOff += a.length; }
-    const pF32 = new Float32Array(Math.max(4, pfOff));
-    f32List.forEach((a, i) => pF32.set(a, pfOffsets[i]));
-    const pDataF32Buf = createBufferWithData(d, pF32, GPUBufferUsage.STORAGE, `pDataF32_L${lvlData.level}`);
+    if (allocateProlong || allocateSensitivity) {
+      const u32List = [
+        pFin.fineParentIndices,
+        pFin.coarseChildOffsets,
+        pFin.coarseChildIndices,
+        fineData.targetIndices,
+        pNext ? pNext.fineParentIndices : new Uint32Array(0),
+      ];
+      let puOff = 0;
+      puOffsets = [];
+      for (const a of u32List) { puOffsets.push(puOff); puOff += a.length; }
+      const pU32 = new Uint32Array(Math.max(4, puOff));
+      u32List.forEach((a, i) => pU32.set(a, puOffsets[i]));
+      pDataU32Buf = createBufferWithData(d, pU32, GPUBufferUsage.STORAGE, `pDataU32_L${lvlData.level}`);
 
-    // Sensitivity buffers (12 cols * nPad vec4)
-    const gPosBuf = createStorageBuffer(d, 12 * nPad * 16, 0, `gPos_L${lvlData.level}`);
-    const gVelBuf = createStorageBuffer(d, 12 * nPad * 16, 0, `gVel_L${lvlData.level}`);
-    const finePad = alignPad(fineData.numVertices, 64);
-    const miscBuf = createStorageBuffer(d, (14 * Math.max(nPad, finePad) + 16) * 16, 0, `misc_L${lvlData.level}`);
+      const tgtPos4 = packVec3ToVec4(fineData.targetPositions, fineData.targetIndices.length);
+      const f32List = [
+        pFin.fineParentWeights,
+        pFin.coarseChildWeights,
+        tgtPos4,
+        pNext ? pNext.fineParentWeights : new Float32Array(0),
+      ];
+      let pfOff = 0;
+      pfOffsets = [];
+      for (const a of f32List) { pfOffsets.push(pfOff); pfOff += a.length; }
+      const pF32 = new Float32Array(Math.max(4, pfOff));
+      f32List.forEach((a, i) => pF32.set(a, pfOffsets[i]));
+      pDataF32Buf = createBufferWithData(d, pF32, GPUBufferUsage.STORAGE, `pDataF32_L${lvlData.level}`);
+
+      const finePad = alignPad(fineData.numVertices, 64);
+      miscBuf = createStorageBuffer(d, (14 * Math.max(nPad, finePad) + 16) * 16, 0, `misc_L${lvlData.level}`);
+      if (allocateSensitivity) {
+        gPosBuf = createStorageBuffer(d, 12 * nPad * 16, 0, `gPos_L${lvlData.level}`);
+        gVelBuf = createStorageBuffer(d, 12 * nPad * 16, 0, `gVel_L${lvlData.level}`);
+      } else {
+        gPosBuf = createStorageBuffer(d, 64, 0, `gPosMin_L${lvlData.level}`);
+        gVelBuf = createStorageBuffer(d, 64, 0, `gVelMin_L${lvlData.level}`);
+      }
+    }
 
     // Dedicated render buffers (normals + face/edge/tri-adj buffers for WebGPUClothRenderer)
     const normalBuf = createStorageBuffer(d, nPad * 16, 0, `normals_L${lvlData.level}`);
@@ -642,17 +775,24 @@ export class WebGPUClothSolver {
     };
   }
 
-  initScene(sceneId, nSeg = 20, hierarchyLevels = 2) {
+  initScene(sceneId, nSeg = 20, hierarchyLevels = 2, options = {}) {
     this._destroyLevelBuffers();
     this.sceneId = sceneId;
     this.nSeg = nSeg;
+    this.requestedHierarchyLevels = hierarchyLevels ?? 2;
+
+    const allocateProlong = options.allocateProlong ?? false;
+    const allocateSensitivity = options.allocateSensitivity ?? false;
+    const effectiveLevels = (allocateProlong || allocateSensitivity) ? (hierarchyLevels ?? 2) : 0;
 
     const finestState = buildClothScene(sceneId, nSeg);
     this._applyRuntimeParamsToState(finestState);
 
-    const hier = buildProgressiveHierarchy(finestState, hierarchyLevels);
+    const hier = buildProgressiveHierarchy(finestState, effectiveLevels);
     this.finestLevel = hier.finestLevel;
-    this.levels = hier.levels.map((lvlData) => this._createLevelGpuResources(lvlData, finestState));
+    this.levels = hier.levels.map((lvlData) =>
+      this._createLevelGpuResources(lvlData, finestState, { allocateProlong, allocateSensitivity })
+    );
 
     // Create shared pinned & target render buffers
     const d = this.device;
@@ -666,120 +806,128 @@ export class WebGPUClothSolver {
     this.targetPosBuf = createBufferWithData(d, tgt4, GPUBufferUsage.STORAGE, 'clothTargetPositions');
 
     const fineLvl = this.levels[this.finestLevel];
-    const makeProlongUniform = (lvl, srcSlice, dstSlice, colIdx, fineTargetLvl) => {
-      const ab = new ArrayBuffer(128);
-      const u32 = new Uint32Array(ab);
-      const f32 = new Float32Array(ab);
-      const fine = fineTargetLvl ?? fineLvl;
-      u32[0] = lvl.nV;
-      u32[1] = fine.nV;
-      u32[2] = lvl.nPad;
-      u32[3] = fine.nPad;
-      u32[4] = srcSlice;
-      u32[5] = dstSlice;
-      u32[6] = colIdx;
-      u32[7] = 3;
-      u32[8] = fineLvl.state.targetIndices.length;
-      u32[9] = lvl.wgVerts;
-      u32[10] = lvl.maxWG;
-      u32[11] = lvl.offReduceVec4;
-      f32[12] = this.runtimeParams.dt ?? 0.02;
-      f32[13] = f32[12] * f32[12];
-      f32[14] = this.runtimeParams.muFriction;
-      f32[15] = lvl.state.epsVFriction;
-      u32[16] = (this.energyMask & (1 << 7)) ? 1 : 0;
-      u32[17] = (this.energyMask & (1 << 6)) ? 1 : 0;
-      u32[18] = 0;
-      u32[19] = 0;
-      f32[20] = 1.0;
-      u32[21] = lvl.restOffsets[1];
-      u32[22] = lvl.puOffsets[0];
-      u32[23] = lvl.pfOffsets[0];
-      u32[24] = lvl.puOffsets[1];
-      u32[25] = lvl.puOffsets[2];
-      u32[26] = lvl.pfOffsets[1];
-      u32[27] = lvl.puOffsets[3];
-      u32[28] = lvl.pfOffsets[2];
-      u32[29] = lvl.puOffsets[4];
-      u32[30] = lvl.pfOffsets[3];
-      u32[31] = lvl.level < this.finestLevel ? 1 : 0;
-      return createBufferWithData(d, new Uint32Array(ab), GPUBufferUsage.UNIFORM, 'prolongU');
-    };
+    if (allocateProlong || allocateSensitivity) {
+      const makeProlongUniform = (lvl, srcSlice, dstSlice, colIdx, fineTargetLvl) => {
+        const ab = new ArrayBuffer(128);
+        const u32 = new Uint32Array(ab);
+        const f32 = new Float32Array(ab);
+        const fine = fineTargetLvl ?? fineLvl;
+        u32[0] = lvl.nV;
+        u32[1] = fine.nV;
+        u32[2] = lvl.nPad;
+        u32[3] = fine.nPad;
+        u32[4] = srcSlice;
+        u32[5] = dstSlice;
+        u32[6] = colIdx;
+        u32[7] = 3;
+        u32[8] = fineLvl.state.targetIndices.length;
+        u32[9] = lvl.wgVerts;
+        u32[10] = lvl.maxWG;
+        u32[11] = lvl.offReduceVec4;
+        f32[12] = this.runtimeParams.dt ?? 0.02;
+        f32[13] = f32[12] * f32[12];
+        f32[14] = this.runtimeParams.muFriction;
+        f32[15] = lvl.state.epsVFriction;
+        u32[16] = (this.energyMask & (1 << 7)) ? 1 : 0;
+        u32[17] = (this.energyMask & (1 << 6)) ? 1 : 0;
+        u32[18] = 0;
+        u32[19] = 0;
+        f32[20] = 1.0;
+        u32[21] = lvl.restOffsets[1];
+        u32[22] = lvl.puOffsets[0];
+        u32[23] = lvl.pfOffsets[0];
+        u32[24] = lvl.puOffsets[1];
+        u32[25] = lvl.puOffsets[2];
+        u32[26] = lvl.pfOffsets[1];
+        u32[27] = lvl.puOffsets[3];
+        u32[28] = lvl.pfOffsets[2];
+        u32[29] = lvl.puOffsets[4];
+        u32[30] = lvl.pfOffsets[3];
+        u32[31] = lvl.level < this.finestLevel ? 1 : 0;
+        return createBufferWithData(d, new Uint32Array(ab), GPUBufferUsage.UNIFORM, 'prolongU');
+      };
 
-    const makeProlongBG = (lvl, uBuf, targetLvl = fineLvl) => {
-      const fineBuf = targetLvl === lvl ? this.dummyVertVecBuf : targetLvl.vertVecBuf;
-      return d.createBindGroup({
-        layout: this.bgProlongLayout,
-        entries: [
-          { binding: 0, resource: { buffer: uBuf } },
-          { binding: 1, resource: { buffer: lvl.pDataU32Buf } },
-          { binding: 2, resource: { buffer: lvl.pDataF32Buf } },
-          { binding: 3, resource: { buffer: lvl.vertVecBuf } },
-          { binding: 4, resource: { buffer: fineBuf } },
-          { binding: 5, resource: { buffer: lvl.restBuf } },
-          { binding: 6, resource: { buffer: lvl.gPosBuf } },
-          { binding: 7, resource: { buffer: lvl.gVelBuf } },
-          { binding: 8, resource: { buffer: lvl.miscBuf } },
-        ],
-      });
-    };
+      const makeProlongBG = (lvl, uBuf, targetLvl = fineLvl) => {
+        const fineBuf = targetLvl === lvl ? this.dummyVertVecBuf : targetLvl.vertVecBuf;
+        return d.createBindGroup({
+          layout: this.bgProlongLayout,
+          entries: [
+            { binding: 0, resource: { buffer: uBuf } },
+            { binding: 1, resource: { buffer: lvl.pDataU32Buf } },
+            { binding: 2, resource: { buffer: lvl.pDataF32Buf } },
+            { binding: 3, resource: { buffer: lvl.vertVecBuf } },
+            { binding: 4, resource: { buffer: fineBuf } },
+            { binding: 5, resource: { buffer: lvl.restBuf } },
+            { binding: 6, resource: { buffer: lvl.gPosBuf } },
+            { binding: 7, resource: { buffer: lvl.gVelBuf } },
+            { binding: 8, resource: { buffer: lvl.miscBuf } },
+          ],
+        });
+      };
 
-    // Link Prolongation & Merge BindGroups between each level l and finest level L (and next finer l+1)
+      // Link Prolongation & Merge BindGroups between each level l and finest level L (and next finer l+1)
+      for (let l = 0; l <= this.finestLevel; l++) {
+        const lvl = this.levels[l];
+        lvl.uProlongPos = makeProlongUniform(lvl, 0, 0, 0);
+        lvl.uProlongTrial = makeProlongUniform(lvl, 4, 4, 0);
+        lvl.uProlongPcgP = makeProlongUniform(lvl, 9, 9, 0);
+        lvl.uRestrictGrad = makeProlongUniform(lvl, 5, 5, 0);
+        lvl.uRestrictAp = makeProlongUniform(lvl, 10, 10, 0);
+
+        lvl.prolongPosBG = makeProlongBG(lvl, lvl.uProlongPos);
+        lvl.prolongTrialBG = makeProlongBG(lvl, lvl.uProlongTrial);
+        lvl.prolongPcgPBG = makeProlongBG(lvl, lvl.uProlongPcgP);
+        lvl.restrictGradBG = makeProlongBG(lvl, lvl.uRestrictGrad);
+        lvl.restrictApBG = makeProlongBG(lvl, lvl.uRestrictAp);
+
+        if (allocateSensitivity) {
+          lvl.uSensInit = makeProlongUniform(lvl, 0, 0, 0);
+          lvl.uEvalObj = makeProlongUniform(lvl, 0, 0, 0);
+          lvl.sensInitBG = makeProlongBG(lvl, lvl.uSensInit);
+          lvl.evalObjBG = makeProlongBG(lvl, lvl.uEvalObj);
+          lvl.uSensCols = [];
+          lvl.sensColBGs = [];
+          for (let col = 0; col < 12; col++) {
+            const uC = makeProlongUniform(lvl, 0, 0, col);
+            lvl.uSensCols.push(uC);
+            lvl.sensColBGs.push(makeProlongBG(lvl, uC));
+          }
+        }
+
+        if (l < this.finestLevel) {
+          const nextLvl = this.levels[l + 1];
+          lvl.uVelPro = makeProlongUniform(lvl, 0, 0, 0, nextLvl);
+          lvl.prolongNextBG = makeProlongBG(lvl, lvl.uVelPro, nextLvl);
+          lvl.mergeE0BG = d.createBindGroup({
+            layout: this.bgMergeLayout,
+            entries: [
+              { binding: 0, resource: { buffer: this.mergeModeE0Buf } },
+              { binding: 1, resource: { buffer: lvl.simStateBuf } },
+              { binding: 2, resource: { buffer: fineLvl.proxyFineSimStateBuf } },
+            ],
+          });
+          lvl.mergeETrialBG = d.createBindGroup({
+            layout: this.bgMergeLayout,
+            entries: [
+              { binding: 0, resource: { buffer: this.mergeModeETrialBuf } },
+              { binding: 1, resource: { buffer: lvl.simStateBuf } },
+              { binding: 2, resource: { buffer: fineLvl.proxyFineSimStateBuf } },
+            ],
+          });
+          lvl.mergeAlwaysBG = d.createBindGroup({
+            layout: this.bgMergeLayout,
+            entries: [
+              { binding: 0, resource: { buffer: this.mergeModeAlwaysBuf } },
+              { binding: 1, resource: { buffer: lvl.simStateBuf } },
+              { binding: 2, resource: { buffer: fineLvl.proxyFineSimStateBuf } },
+            ],
+          });
+        }
+      }
+    }
+
     for (let l = 0; l <= this.finestLevel; l++) {
-      const lvl = this.levels[l];
-      lvl.uProlongPos = makeProlongUniform(lvl, 0, 0, 0);
-      lvl.uProlongTrial = makeProlongUniform(lvl, 4, 4, 0);
-      lvl.uProlongPcgP = makeProlongUniform(lvl, 9, 9, 0);
-      lvl.uRestrictGrad = makeProlongUniform(lvl, 5, 5, 0);
-      lvl.uRestrictAp = makeProlongUniform(lvl, 10, 10, 0);
-      lvl.uSensInit = makeProlongUniform(lvl, 0, 0, 0);
-      lvl.uEvalObj = makeProlongUniform(lvl, 0, 0, 0);
-
-      lvl.prolongPosBG = makeProlongBG(lvl, lvl.uProlongPos);
-      lvl.prolongTrialBG = makeProlongBG(lvl, lvl.uProlongTrial);
-      lvl.prolongPcgPBG = makeProlongBG(lvl, lvl.uProlongPcgP);
-      lvl.restrictGradBG = makeProlongBG(lvl, lvl.uRestrictGrad);
-      lvl.restrictApBG = makeProlongBG(lvl, lvl.uRestrictAp);
-      lvl.sensInitBG = makeProlongBG(lvl, lvl.uSensInit);
-      lvl.evalObjBG = makeProlongBG(lvl, lvl.uEvalObj);
-      lvl.uSensCols = [];
-      lvl.sensColBGs = [];
-      for (let col = 0; col < 12; col++) {
-        const uC = makeProlongUniform(lvl, 0, 0, col);
-        lvl.uSensCols.push(uC);
-        lvl.sensColBGs.push(makeProlongBG(lvl, uC));
-      }
-
-      if (l < this.finestLevel) {
-        const nextLvl = this.levels[l + 1];
-        lvl.uVelPro = makeProlongUniform(lvl, 0, 0, 0, nextLvl);
-        lvl.prolongNextBG = makeProlongBG(lvl, lvl.uVelPro, nextLvl);
-        lvl.mergeE0BG = d.createBindGroup({
-          layout: this.bgMergeLayout,
-          entries: [
-            { binding: 0, resource: { buffer: this.mergeModeE0Buf } },
-            { binding: 1, resource: { buffer: lvl.simStateBuf } },
-            { binding: 2, resource: { buffer: fineLvl.proxyFineSimStateBuf } },
-          ],
-        });
-        lvl.mergeETrialBG = d.createBindGroup({
-          layout: this.bgMergeLayout,
-          entries: [
-            { binding: 0, resource: { buffer: this.mergeModeETrialBuf } },
-            { binding: 1, resource: { buffer: lvl.simStateBuf } },
-            { binding: 2, resource: { buffer: fineLvl.proxyFineSimStateBuf } },
-          ],
-        });
-        lvl.mergeAlwaysBG = d.createBindGroup({
-          layout: this.bgMergeLayout,
-          entries: [
-            { binding: 0, resource: { buffer: this.mergeModeAlwaysBuf } },
-            { binding: 1, resource: { buffer: lvl.simStateBuf } },
-            { binding: 2, resource: { buffer: fineLvl.proxyFineSimStateBuf } },
-          ],
-        });
-      }
-      this._uploadLevelParams(lvl, this.runtimeParams.dt ?? 0.02, 0.0);
+      this._uploadLevelParams(this.levels[l], this.runtimeParams.dt ?? 0.02, 0.0);
     }
 
     this.stats.stepCount = 0;
@@ -795,27 +943,46 @@ export class WebGPUClothSolver {
     this.invState.activeLevel = this.finestLevel;
     this.invState.finestLevel = this.finestLevel;
 
-    // Evaluate initial energy breakdown at t=0
-    const encE = this.device.createCommandEncoder({ label: 'initEnergy' });
-    this._encodeEvalLevel(encE, fineLvl, 'posEvalOnly', false, false, false);
-    this.device.queue.submit([encE.finish()]);
+    // Evaluate initial energy breakdown at t=0 when core pipelines are compiled
+    if (this.isReady) {
+      const encE = this.device.createCommandEncoder({ label: 'initEnergy' });
+      this._encodeEvalLevel(encE, fineLvl, 'posEvalOnly', false, false, false);
+      this.device.queue.submit([encE.finish()]);
+    }
     this.simVersion++;
   }
 
   async refreshInitialStats() {
     const fineLvl = this.levels[this.finestLevel];
     if (!fineLvl) return this.getStatusSnapshot();
-    const st = await this._readSimStatus(fineLvl);
-    this.stats.totalEnergy = st.totalEnergy;
-    this.stats.energyInertia = st.energyInertia;
-    this.stats.energyGravity = st.energyGravity;
-    this.stats.energyDBC = st.energyDBC;
-    this.stats.energyMembrane = st.energyMembrane;
-    this.stats.energyBending = st.energyBending;
-    this.stats.energyWind = st.energyWind;
-    this.stats.energyBarrier = st.energyBarrier;
-    this.stats.energyFriction = st.energyFriction;
-    return this.getStatusSnapshot();
+    const epochAtCall = this._sceneEpoch;
+    const readBuf = this.device.createBuffer({
+      label: 'clothInitStatsRead',
+      size: 256,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    try {
+      const enc = this.device.createCommandEncoder();
+      enc.copyBufferToBuffer(fineLvl.simStateBuf, 0, readBuf, 0, 192);
+      this.device.queue.submit([enc.finish()]);
+      await readBuf.mapAsync(GPUMapMode.READ);
+      const st = this._parseSimStatus(readBuf.getMappedRange());
+      readBuf.unmap();
+      if (epochAtCall === this._sceneEpoch) {
+        this.stats.totalEnergy = st.totalEnergy;
+        this.stats.energyInertia = st.energyInertia;
+        this.stats.energyGravity = st.energyGravity;
+        this.stats.energyDBC = st.energyDBC;
+        this.stats.energyMembrane = st.energyMembrane;
+        this.stats.energyBending = st.energyBending;
+        this.stats.energyWind = st.energyWind;
+        this.stats.energyBarrier = st.energyBarrier;
+        this.stats.energyFriction = st.energyFriction;
+      }
+      return this.getStatusSnapshot();
+    } finally {
+      readBuf.destroy();
+    }
   }
 
   _applyRuntimeParamsToState(state) {
@@ -835,6 +1002,14 @@ export class WebGPUClothSolver {
     state.muFriction = p.muFriction;
     state.enableSelfCollision = p.enableSelfCollision;
     state.initialVelocity = [p.initVelX, p.initVelY, p.initVelZ];
+    state.twistRate = p.twistRate ?? 1.5;
+  }
+
+  _syncTwistDBCTargets(lvl, t) {
+    if (this.sceneId !== SCENE_ID.ClothTwist || !lvl) return;
+    lvl.state.twistRate = this.runtimeParams.twistRate ?? 1.5;
+    const dbc4 = packTwistDBCTargets4(lvl.state, t);
+    this.device.queue.writeBuffer(lvl.restBuf, lvl.restOffsets[3] * 4, dbc4);
   }
 
   setParams(p) {
@@ -864,14 +1039,22 @@ export class WebGPUClothSolver {
     const tgt4 = packVec3ToVec4(fine.state.targetPositions, Math.max(1, fine.state.targetIndices.length));
     this.device.queue.writeBuffer(this.targetPosBuf, 0, tgt4);
     for (const lvl of this.levels) {
-      const fOff = lvl.pfOffsets[2] * 4;
-      this.device.queue.writeBuffer(lvl.pDataF32Buf, fOff, tgt4);
+      if (lvl.pDataF32Buf && lvl.pfOffsets) {
+        const fOff = lvl.pfOffsets[2] * 4;
+        this.device.queue.writeBuffer(lvl.pDataF32Buf, fOff, tgt4);
+      }
     }
     this.simVersion++;
   }
 
   setProgressive(numCoarseLevels) {
-    this.initScene(this.sceneId, this.nSeg, numCoarseLevels);
+    this.requestedHierarchyLevels = numCoarseLevels;
+    if (this.pdState.running || this.invState.running) {
+      this.initScene(this.sceneId, this.nSeg, numCoarseLevels, {
+        allocateProlong: true,
+        allocateSensitivity: this.invState.running,
+      });
+    }
   }
 
   _uploadLevelParams(lvl, dt, elapsedTime = 0.0) {
@@ -971,7 +1154,7 @@ export class WebGPUClothSolver {
 
   _encodeEvalDirect(pass, lvl, solverBG, modeBG, doSelfPairs, computeGrad, computeHess) {
     const p = this.pipelines;
-    if (doSelfPairs) {
+    if (doSelfPairs && p.clearSelfPairs && p.evalSelfPairs) {
       pass.setBindGroup(0, solverBG);
       pass.setBindGroup(1, modeBG);
       pass.setPipeline(p.clearSelfPairs);
@@ -991,8 +1174,10 @@ export class WebGPUClothSolver {
     pass.dispatchWorkgroups(lvl.wgFaces);
     pass.setPipeline(p.evalHinges);
     pass.dispatchWorkgroups(lvl.wgHinges);
-    pass.setPipeline(p.evalClothEdges);
-    pass.dispatchWorkgroups(lvl.wgEdges);
+    if (lvl.state.cube.enabled && p.evalClothEdges) {
+      pass.setPipeline(p.evalClothEdges);
+      pass.dispatchWorkgroups(lvl.wgEdges);
+    }
     pass.setPipeline(p.evalVertices);
     pass.dispatchWorkgroups(lvl.wgVerts);
     pass.setPipeline(p.finalizeEnergy);
@@ -1117,13 +1302,13 @@ export class WebGPUClothSolver {
     pass.dispatchWorkgroups(1);
     pass.setPipeline(p.ccdVertices);
     pass.dispatchWorkgroups(lvl.wgVerts);
-    if ((this.energyMask & (1 << 6)) !== 0 && lvl.state.cube.enabled) {
+    if ((this.energyMask & (1 << 6)) !== 0 && lvl.state.cube.enabled && p.ccdCubePT && p.ccdCubeEE) {
       pass.setPipeline(p.ccdCubePT);
       pass.dispatchWorkgroups(lvl.wgFaces);
       pass.setPipeline(p.ccdCubeEE);
       pass.dispatchWorkgroups(lvl.wgEdges);
     }
-    if (selfEnabled) {
+    if (selfEnabled && p.ccdSelfPT && p.ccdSelfEE) {
       pass.setPipeline(p.ccdSelfPT);
       pass.dispatchWorkgroups(lvl.wgFaces);
       pass.setPipeline(p.ccdSelfEE);
@@ -1215,6 +1400,7 @@ export class WebGPUClothSolver {
     const p = this.pipelines;
     const t0 = performance.now();
     const elapsed = lvl.state.elapsedTime ?? 0.0;
+    this._syncTwistDBCTargets(lvl, elapsed + dt);
     this._uploadLevelParams(lvl, dt, elapsed);
     if (lvl.level < this.finestLevel) {
       this._uploadLevelParams(this.levels[this.finestLevel], dt, elapsed);
@@ -1274,16 +1460,27 @@ export class WebGPUClothSolver {
    * submits immediately with zero blocking mapAsync, and reads timing/stats asynchronously.
    */
   stepSync(dt, substeps = 1) {
+    if (!this.isReady) return false;
     const fineLvl = this.levels[this.finestLevel];
     if (!fineLvl) return false;
 
     const p = this.pipelines;
+    const selfEnabled = (this.energyMask & (1 << 6)) !== 0 && this.runtimeParams.enableSelfCollision;
+    const needCube = fineLvl.state.cube.enabled && (!p.evalClothEdges || !p.ccdCubePT || !p.ccdCubeEE);
+    const needSelf = selfEnabled && (!p.evalSelfPairs || !p.ccdSelfPT || !p.ccdSelfEE);
+    if (needCube || needSelf) {
+      this.ensureActiveFeatures().then(() => {
+        this.onFeaturesReady?.();
+      });
+      return false;
+    }
+
     const nSubs = Math.max(1, substeps | 0);
     const subDt = dt / nSubs;
     const recordStart = performance.now();
-    const selfEnabled = (this.energyMask & (1 << 6)) !== 0 && this.runtimeParams.enableSelfCollision;
     const hasBarrier = (this.energyMask & (1 << 6)) !== 0 && (fineLvl.state.hasFloor || fineLvl.state.cube.enabled || selfEnabled);
-    const maxForwardNewton = Math.min(this.runtimeParams.maxNewtonIters, hasBarrier ? 28 : 6);
+    const hasMovingDBC = this.sceneId === SCENE_ID.ClothTwist;
+    const maxForwardNewton = Math.min(this.runtimeParams.maxNewtonIters, (hasBarrier || hasMovingDBC) ? 28 : 6);
     const pcgCount = fineLvl.nV <= 150 ? 28 : (hasBarrier ? 56 : 36);
     const lsCount = hasBarrier ? 14 : 3;
 
@@ -1296,6 +1493,7 @@ export class WebGPUClothSolver {
 
     for (let s = 0; s < nSubs; s++) {
       const elapsed = fineLvl.state.elapsedTime ?? 0.0;
+      this._syncTwistDBCTargets(fineLvl, elapsed + subDt);
       this._uploadLevelParams(fineLvl, subDt, elapsed);
 
       const enc = this.device.createCommandEncoder({ label: `clothForward_${s}` });
@@ -1415,6 +1613,7 @@ export class WebGPUClothSolver {
       // Reset kDBC = 1e6 in simStateBuf
       d.queue.writeBuffer(lvl.simStateBuf, 48, new Float32Array([1e6]));
       lvl.state.elapsedTime = 0.0;
+      this._syncTwistDBCTargets(lvl, 0.0);
     }
     d.queue.submit([enc.finish()]);
   }
@@ -1442,7 +1641,12 @@ export class WebGPUClothSolver {
   // Phase 2: Progressive Dynamics Rollout (0 -> 1 -> ... -> L)
   // -------------------------------------------------------------------------
   async startProgressiveRollout(hierarchyLevels, numSteps, dt) {
-    this.initScene(this.sceneId, this.nSeg, hierarchyLevels);
+    await this.ensureProgressiveInversePipelines();
+    this.initScene(this.sceneId, this.nSeg, hierarchyLevels, {
+      allocateProlong: true,
+      allocateSensitivity: false,
+    });
+    await this.ensureActiveFeatures();
     await this._resetAllLevelKinematicsOnGpu();
     const L = this.finestLevel;
     this.pdState = {
@@ -1886,7 +2090,12 @@ export class WebGPUClothSolver {
   }
 
   async startInverseOpt(cfg) {
-    this.initScene(this.sceneId, this.nSeg, cfg.hierarchyLevels);
+    await this.ensureProgressiveInversePipelines();
+    this.initScene(this.sceneId, this.nSeg, cfg.hierarchyLevels, {
+      allocateProlong: true,
+      allocateSensitivity: true,
+    });
+    await this.ensureActiveFeatures();
     const L = this.finestLevel;
     const theta0 = this._extractTheta(cfg.paramType);
     this.invState = {

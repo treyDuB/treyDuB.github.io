@@ -8,6 +8,7 @@ export const SCENE_ID = {
   HangingCloth: 0,
   ClothTossFlat: 1,
   ClothTossCube: 2,
+  ClothTwist: 3,
 };
 
 function cross3(ax, ay, az, bx, by, bz) {
@@ -342,6 +343,32 @@ export function updateHangingClothTargetAngle(state, angleDeg) {
   }
 }
 
+export function packTwistDBCTargets4(state, t) {
+  const nV = state.numVertices;
+  const out = new Float32Array(nV * 4);
+  const seg = state.nSeg;
+  const verts1D = seg + 1;
+  const centerY = state.twistCenterY ?? 0.35;
+  const theta = Math.min(Math.max(0.0, state.twistRate ?? 1.5) * t, state.twistMaxAngle ?? Math.PI);
+  const cosT = Math.cos(theta);
+  const sinT = Math.sin(theta);
+
+  for (let v = 0; v < nV; v++) {
+    if (!state.dbcVertexMask[v]) continue;
+    const i = v % verts1D;
+    const sign = i === 0 ? 1.0 : -1.0;
+    const rx = state.restPositions[v * 3 + 0];
+    const ry0 = state.restPositions[v * 3 + 1] - centerY;
+    const rz0 = state.restPositions[v * 3 + 2];
+    const sa = sign * sinT;
+    out[v * 4 + 0] = rx;
+    out[v * 4 + 1] = centerY + ry0 * cosT - rz0 * sa;
+    out[v * 4 + 2] = ry0 * sa + rz0 * cosT;
+    out[v * 4 + 3] = 0.0;
+  }
+  return out;
+}
+
 export function applyCornerVelocities(nSeg, numVertices, vCorners) {
   const seg = Math.max(1, nSeg);
   const verts1D = seg + 1;
@@ -412,6 +439,9 @@ export function buildClothScene(sceneId, nSeg) {
     targetIndices: new Uint32Array(0),
     targetPositions: new Float32Array(0),
     targetAngleDeg: 40.0,
+    twistRate: 1.5,
+    twistMaxAngle: Math.PI,
+    twistCenterY: 0.35,
   };
 
   if (sceneId === SCENE_ID.HangingCloth) {
@@ -434,6 +464,60 @@ export function buildClothScene(sceneId, nSeg) {
       state.dbcTargets[i * 3 + 2] = restPositions[i * 3 + 2];
     }
     updateHangingClothTargetAngle(state, 40.0);
+  } else if (sceneId === SCENE_ID.ClothTwist) {
+    for (let i = 0; i < numVertices; i++) {
+      restPositions[i * 3 + 1] += state.twistCenterY;
+    }
+    state.positions.set(restPositions);
+    state.windType = 0;
+    state.windDir = [0.0, 0.0, 0.0];
+    state.hasFloor = false;
+    state.cube.enabled = false;
+    state.enableSelfCollision = true;
+    state.selfDHat = 0.006;
+    state.muFriction = 0.2;
+    computeRestGeometry(state);
+
+    const verts1D = seg + 1;
+    const pinnedCount = verts1D * 2;
+    state.pinnedIndices = new Uint32Array(pinnedCount);
+    for (let j = 0; j <= seg; j++) {
+      const rightIdx = j * verts1D;
+      const leftIdx = j * verts1D + seg;
+      state.pinnedIndices[j * 2 + 0] = rightIdx;
+      state.pinnedIndices[j * 2 + 1] = leftIdx;
+
+      state.dbcVertexMask[rightIdx] = 1;
+      state.dbcTargets[rightIdx * 3 + 0] = restPositions[rightIdx * 3 + 0];
+      state.dbcTargets[rightIdx * 3 + 1] = restPositions[rightIdx * 3 + 1];
+      state.dbcTargets[rightIdx * 3 + 2] = restPositions[rightIdx * 3 + 2];
+
+      state.dbcVertexMask[leftIdx] = 1;
+      state.dbcTargets[leftIdx * 3 + 0] = restPositions[leftIdx * 3 + 0];
+      state.dbcTargets[leftIdx * 3 + 1] = restPositions[leftIdx * 3 + 1];
+      state.dbcTargets[leftIdx * 3 + 2] = restPositions[leftIdx * 3 + 2];
+    }
+
+    const previewTheta = state.twistRate * 1.2;
+    const cosT = Math.cos(previewTheta);
+    const sinT = Math.sin(previewTheta);
+    state.targetIndices = new Uint32Array(pinnedCount);
+    state.targetPositions = new Float32Array(pinnedCount * 3);
+    for (let j = 0; j <= seg; j++) {
+      const rightIdx = j * verts1D;
+      const leftIdx = j * verts1D + seg;
+      const rz0 = restPositions[rightIdx * 3 + 2];
+      state.targetIndices[j * 2 + 0] = rightIdx;
+      state.targetPositions[j * 6 + 0] = restPositions[rightIdx * 3 + 0];
+      state.targetPositions[j * 6 + 1] = state.twistCenterY - rz0 * sinT;
+      state.targetPositions[j * 6 + 2] = rz0 * cosT;
+
+      const lz0 = restPositions[leftIdx * 3 + 2];
+      state.targetIndices[j * 2 + 1] = leftIdx;
+      state.targetPositions[j * 6 + 3] = restPositions[leftIdx * 3 + 0];
+      state.targetPositions[j * 6 + 4] = state.twistCenterY + lz0 * sinT;
+      state.targetPositions[j * 6 + 5] = lz0 * cosT;
+    }
   } else {
     const isCube = sceneId === SCENE_ID.ClothTossCube;
     const offY = isCube ? 0.45 : 0.35;

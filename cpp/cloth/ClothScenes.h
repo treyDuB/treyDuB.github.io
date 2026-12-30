@@ -25,6 +25,12 @@ void buildClothTossFlatScene(ClothState& state, int nSeg);
 // Builds Scene 3: Cloth Toss onto a Cube (ground plane + rigid cube collider).
 void buildClothTossCubeScene(ClothState& state, int nSeg);
 
+// Builds Scene 4: Classic Cloth Twist (two opposite edges pinned and rotated in opposite directions).
+void buildClothTwistScene(ClothState& state, int nSeg);
+
+// Updates time-varying Dirichlet boundary condition targets (e.g., ClothTwist rotation) for time t.
+void updateSceneDBCs(ClothState& state, double t);
+
 // Updates the Hanging Cloth bottom-row target positions for a desired swing angle (degrees).
 void updateHangingClothTargetAngle(ClothState& state, double angleDeg);
 

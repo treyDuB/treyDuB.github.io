@@ -672,6 +672,85 @@ bool checkPhase4ScenesAndPD() {
         if (pdMaxY <= cubeTop) return false;
     }
 
+    // 3. Scene 4: Cloth Twist (moving opposite-edge DBCs + self-collision + PD hierarchy)
+    {
+        const int nSeg = 8;
+        const int steps = 60;
+        const double dt = 0.02;
+
+        ClothSolver solver;
+        solver.initScene(SceneId::ClothTwist, nSeg);
+        if (static_cast<int>(solver.state.dbcs.size()) != 2 * (nSeg + 1)) {
+            std::cerr << "FAILED: Scene 4 expected 2*(nSeg+1) DBCs\n";
+            return false;
+        }
+        for (int s = 0; s < steps; ++s) {
+            solver.step(dt, 1);
+            for (const auto& p : solver.state.positions) {
+                if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+                    std::cerr << "FAILED: Scene 4 non-finite vertex\n";
+                    return false;
+                }
+            }
+        }
+        // Verify moving DBC targets tracked the twisted endpoints at t = steps * dt
+        double maxDbcErr = 0.0;
+        for (const auto& c : solver.state.dbcs) {
+            maxDbcErr = std::max(maxDbcErr, (solver.state.positions[c.vertex] - c.target).norm());
+        }
+        // Verify right corner (j=0, i=0 -> z0=+0.5) rotated by +theta around twistCenterY
+        const double theta = std::min(solver.state.twistRate * (steps * dt), solver.state.twistMaxAngle);
+        const double expectedRightY = solver.state.twistCenterY - 0.5 * std::sin(theta);
+        const double expectedLeftY = solver.state.twistCenterY + 0.5 * std::sin(theta);
+        const double rightCornerErr = std::abs(solver.state.positions[0].y - expectedRightY);
+        const double leftCornerErr = std::abs(solver.state.positions[nSeg].y - expectedLeftY);
+
+        // Verify twist cap holds at twistMaxAngle (pi rad/end => 360 deg relative)
+        ClothState capCheck = solver.state;
+        updateSceneDBCs(capCheck, 10.0);
+        if (std::abs(capCheck.dbcs[0].target.z - (-0.5)) > 1e-12 ||
+            std::abs(capCheck.dbcs[0].target.y - capCheck.twistCenterY) > 1e-12) {
+            std::cerr << "FAILED: Scene 4 twist cap assertion\n";
+            return false;
+        }
+
+        std::cout << "[Test] Scene 4 (ClothTwist, 60 steps): maxDbcErr=" << maxDbcErr
+                  << " rightY=" << solver.state.positions[0].y
+                  << " leftY=" << solver.state.positions[nSeg].y
+                  << " barrierE=" << solver.stats.energyBarrier << "\n";
+        if (maxDbcErr > 1e-4 || rightCornerErr > 1e-3 || leftCornerErr > 1e-3) {
+            std::cerr << "FAILED: Scene 4 moving DBC tracking error\n";
+            return false;
+        }
+
+        // Verify Progressive Dynamics rollout across hierarchy levels (L0=2x2 -> L1=4x4 -> L2=8x8)
+        ClothSolver pdSolver;
+        pdSolver.initScene(SceneId::ClothTwist, nSeg);
+        pdSolver.initProgressive(2);
+        ProgressiveRolloutStats pdStats = pdSolver.runProgressiveRollout(steps, dt);
+        if (pdSolver.getRolloutFrameCount() != steps + 1) return false;
+
+        double maxPdDbcErr = 0.0;
+        for (const auto& c : pdSolver.state.dbcs) {
+            maxPdDbcErr = std::max(maxPdDbcErr, (pdSolver.state.positions[c.vertex] - c.target).norm());
+        }
+        double sumDiffSq = 0.0;
+        for (int i = 0; i < pdSolver.state.numVertices; ++i) {
+            if (!std::isfinite(pdSolver.state.positions[i].x)) return false;
+            const double d = (pdSolver.state.positions[i] - solver.state.positions[i]).norm();
+            sumDiffSq += d * d;
+        }
+        const double rmsDiff = std::sqrt(sumDiffSq / pdSolver.state.numVertices);
+        std::cout << "[Test] Scene 4 PD Rollout (L0->L1->L2): L0_newton=" << pdStats.newtonItersByLevel[0]
+                  << " L1_newton=" << pdStats.newtonItersByLevel[1]
+                  << " L2_newton=" << pdStats.newtonItersByLevel[2]
+                  << " rmsDiff=" << rmsDiff << " maxPdDbcErr=" << maxPdDbcErr << "\n";
+        if (maxPdDbcErr > 1e-4 || rmsDiff > 0.05) {
+            std::cerr << "FAILED: Scene 4 PD rollout accuracy/DBC check\n";
+            return false;
+        }
+    }
+
     return true;
 }
 

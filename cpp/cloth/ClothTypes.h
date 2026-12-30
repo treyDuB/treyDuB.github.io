@@ -220,6 +220,7 @@ enum class SceneId : int {
     HangingCloth = 0,
     ClothTossFlat = 1,
     ClothTossCube = 2,
+    ClothTwist = 3,
 };
 
 struct SolverStats {
@@ -301,6 +302,11 @@ struct ClothState {
     int maxNewtonIters = 50;
     double pcgTol = 1e-6;
     int maxPcgIters = 500;
+
+    // Twist scene parameters
+    double twistRate = 1.5;     // rad/s per end (opposite ends rotate +/- twistRate * t)
+    double twistMaxAngle = 3.14159265358979323846; // max rad per end (pi => 360 deg relative)
+    double twistCenterY = 0.35; // centerline height around X-axis
 
     // Inverse target preview (Phase 3)
     double targetAngleDeg = 40.0;

@@ -132,3 +132,39 @@ export function createShaderModule(device, commonSource, moduleSource, label = '
   }
   return mod;
 }
+
+/**
+ * Compile a map of { key: GPUComputePipelineDescriptor } concurrently via createComputePipelineAsync.
+ */
+export async function createComputePipelinesAsync(device, specs, onProgress) {
+  const entries = Object.entries(specs);
+  const total = entries.length;
+  let completed = 0;
+  const results = await Promise.all(
+    entries.map(async ([key, desc]) => {
+      const pipeline = await device.createComputePipelineAsync(desc);
+      completed += 1;
+      if (onProgress) onProgress(completed, total, key);
+      return [key, pipeline];
+    })
+  );
+  return Object.fromEntries(results);
+}
+
+/**
+ * Compile a map of { key: GPURenderPipelineDescriptor } concurrently via createRenderPipelineAsync.
+ */
+export async function createRenderPipelinesAsync(device, specs, onProgress) {
+  const entries = Object.entries(specs);
+  const total = entries.length;
+  let completed = 0;
+  const results = await Promise.all(
+    entries.map(async ([key, desc]) => {
+      const pipeline = await device.createRenderPipelineAsync(desc);
+      completed += 1;
+      if (onProgress) onProgress(completed, total, key);
+      return [key, pipeline];
+    })
+  );
+  return Object.fromEntries(results);
+}

@@ -345,6 +345,107 @@ void buildClothTossCubeScene(ClothState& state, int nSeg) {
     state.targetPositions.emplace_back(state.cube.center.x, topY, state.cube.center.z);
 }
 
+void buildClothTwistScene(ClothState& state, int nSeg) {
+    state = ClothState{};
+    state.sceneId = SceneId::ClothTwist;
+    state.nSeg = std::max(2, nSeg);
+    state.twistRate = 1.5;
+    state.twistCenterY = 0.35;
+
+    std::vector<Vec3> gridPos;
+    std::vector<TriFace> gridFaces;
+    makeClothGrid(state.nSeg, gridPos, gridFaces);
+    for (auto& p : gridPos) {
+        p.y += state.twistCenterY;
+    }
+
+    state.numVertices = static_cast<int>(gridPos.size());
+    state.restPositions = gridPos;
+    state.positions = gridPos;
+    state.prevPositions = gridPos;
+    state.initialVelocity = Vec3{0.0, 0.0, 0.0};
+    state.initVelocities.assign(state.numVertices, Vec3{0.0, 0.0, 0.0});
+    state.velocities = state.initVelocities;
+    state.tildeX = gridPos;
+    state.faces = std::move(gridFaces);
+
+    applyCommonMaterialDefaults(state);
+    state.windType = 0;
+    state.windDir = Vec3{0.0, 0.0, 0.0};
+    state.hasFloor = false;
+    state.cube.enabled = false;
+    state.dHat = 0.008;
+    state.selfDHat = 0.006;
+    state.kappa = 2e5;
+    state.muFriction = 0.2;
+    state.epsVFriction = 0.02;
+    state.enableSelfCollision = true;
+
+    computeRestGeometry(state);
+
+    // Pin opposite X edges: right edge (i = 0, x = +0.5) and left edge (i = nSeg, x = -0.5)
+    const int verts1D = state.nSeg + 1;
+    state.pinnedMask.assign(state.numVertices, 0);
+    state.dbcs.clear();
+    state.dbcs.reserve(static_cast<size_t>(verts1D) * 2);
+    for (int j = 0; j <= state.nSeg; ++j) {
+        const int rightIdx = j * verts1D;
+        state.pinnedMask[rightIdx] = 1;
+        state.dbcs.push_back(DBCConstraint{rightIdx, state.restPositions[rightIdx]});
+
+        const int leftIdx = j * verts1D + state.nSeg;
+        state.pinnedMask[leftIdx] = 1;
+        state.dbcs.push_back(DBCConstraint{leftIdx, state.restPositions[leftIdx]});
+    }
+    state.dbcSatisfied.assign(state.dbcs.size(), 1);
+
+    // Preview target markers: twisted edge poses after 1.2s (60 steps at dt=0.02)
+    const double previewTheta = state.twistRate * 1.2;
+    const double cosT = std::cos(previewTheta);
+    const double sinT = std::sin(previewTheta);
+    state.targetIndices.clear();
+    state.targetPositions.clear();
+    for (int j = 0; j <= state.nSeg; ++j) {
+        const int rightIdx = j * verts1D;
+        const Vec3& rP = state.restPositions[rightIdx];
+        const double z0 = rP.z;
+        state.targetIndices.push_back(rightIdx);
+        state.targetPositions.emplace_back(rP.x, state.twistCenterY - z0 * sinT, z0 * cosT);
+
+        const int leftIdx = j * verts1D + state.nSeg;
+        const Vec3& lP = state.restPositions[leftIdx];
+        const double lz0 = lP.z;
+        state.targetIndices.push_back(leftIdx);
+        state.targetPositions.emplace_back(lP.x, state.twistCenterY + lz0 * sinT, lz0 * cosT);
+    }
+}
+
+void updateSceneDBCs(ClothState& state, double t) {
+    if (state.sceneId != SceneId::ClothTwist || state.dbcs.empty()) return;
+
+    const int verts1D = state.nSeg + 1;
+    const double theta = std::min(std::max(0.0, state.twistRate) * t, state.twistMaxAngle);
+    const double cosT = std::cos(theta);
+    const double sinT = std::sin(theta);
+
+    for (auto& c : state.dbcs) {
+        const int v = c.vertex;
+        if (v < 0 || v >= state.numVertices) continue;
+        const int i = v % verts1D;
+        const double sign = (i == 0) ? 1.0 : -1.0; // i=0 (+X) rotates +theta, i=nSeg (-X) rotates -theta
+        const Vec3& rest = state.restPositions[v];
+        const double y0 = rest.y - state.twistCenterY;
+        const double z0 = rest.z;
+        const double ang = sign * theta;
+        const double ca = cosT;
+        const double sa = sign * sinT;
+        (void)ang;
+        c.target.x = rest.x;
+        c.target.y = state.twistCenterY + y0 * ca - z0 * sa;
+        c.target.z = y0 * sa + z0 * ca;
+    }
+}
+
 void buildScene(SceneId sceneId, ClothState& state, int nSeg) {
     switch (sceneId) {
         case SceneId::HangingCloth:
@@ -355,6 +456,9 @@ void buildScene(SceneId sceneId, ClothState& state, int nSeg) {
             break;
         case SceneId::ClothTossCube:
             buildClothTossCubeScene(state, nSeg);
+            break;
+        case SceneId::ClothTwist:
+            buildClothTwistScene(state, nSeg);
             break;
     }
 }

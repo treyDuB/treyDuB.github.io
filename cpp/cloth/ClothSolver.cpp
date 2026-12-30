@@ -349,6 +349,7 @@ void ClothSolver::stepSingle(double dt) {
         state.tildeX[i] = state.positions[i] + dt * state.velocities[i];
     }
 
+    updateSceneDBCs(state, state.elapsedTime + dt);
     WindEnergy::updateWind(state, state.elapsedTime);
     if ((energyMask & ENERGY_BARRIER) != 0 && (energyMask & ENERGY_FRICTION) != 0) {
         BarrierEnergy::updateFrictionContacts(state, state.positions);
@@ -472,6 +473,7 @@ void ClothSolver::stepLevelSingle(int level, double dt, const std::vector<Vec3>*
         }
     }
 
+    updateSceneDBCs(lState, lState.elapsedTime + dt);
     WindEnergy::updateWind(lState, lState.elapsedTime);
     if ((energyMask & ENERGY_BARRIER) != 0 && (energyMask & ENERGY_FRICTION) != 0) {
         BarrierEnergy::updateFrictionContacts(lState, lState.positions);
@@ -688,6 +690,8 @@ bool ClothSolver::stepProgressiveRollout() {
             state.prevPositions = fineLvl.state.prevPositions;
             state.velocities = fineLvl.state.velocities;
             state.elapsedTime = fineLvl.state.elapsedTime;
+            state.dbcs = fineLvl.state.dbcs;
+            state.dbcSatisfied = fineLvl.state.dbcSatisfied;
             const auto t1 = std::chrono::steady_clock::now();
             pdStats_.elapsedMs =
                 std::chrono::duration<double, std::milli>(t1 - pdStartTime_).count();

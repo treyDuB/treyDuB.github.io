@@ -206,6 +206,11 @@ public:
         }
     }
 
+    void setTwistRate(float twistRate) {
+        solver.state.twistRate = static_cast<double>(twistRate);
+        solver.mutableHierarchy().syncParamsFromFinest(solver.state);
+    }
+
     emscripten::val getColliderInfo() const {
         emscripten::val out = emscripten::val::object();
         out.set("hasFloor", solver.state.hasFloor);
@@ -432,6 +437,7 @@ EMSCRIPTEN_BINDINGS(cloth_module) {
         .function("setParams", &ClothSimEngine::setParams)
         .function("setContactParams", &ClothSimEngine::setContactParams)
         .function("setInitialVelocity", &ClothSimEngine::setInitialVelocity)
+        .function("setTwistRate", &ClothSimEngine::setTwistRate)
         .function("getColliderInfo", &ClothSimEngine::getColliderInfo)
         .function("getPositionView", &ClothSimEngine::getPositionView)
         .function("getIndexView", &ClothSimEngine::getIndexView)

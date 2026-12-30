@@ -1,5 +1,11 @@
 import * as THREE from 'three';
-import { createBufferWithData, createShaderModule, createUniformBuffer } from './WebGPUContext.js';
+import {
+  createBufferWithData,
+  createComputePipelinesAsync,
+  createRenderPipelinesAsync,
+  createShaderModule,
+  createUniformBuffer,
+} from './WebGPUContext.js';
 import clothRenderWgsl from './wgsl/clothRender.wgsl?raw';
 
 const SHADOW_MAP_SIZE = 1024;
@@ -151,9 +157,11 @@ export class WebGPUClothRenderer {
 
     this._viewProj = new THREE.Matrix4();
     this._lightViewProj = new THREE.Matrix4();
+    this.isReady = false;
+    this._initPromise = null;
     this._setupLightMatrix();
     this._initResources();
-    this._initPipelines();
+    this._initLayouts();
   }
 
   _setupLightMatrix() {
@@ -200,10 +208,8 @@ export class WebGPUClothRenderer {
     this.sphereVertBuf = createBufferWithData(d, sphere.data, GPUBufferUsage.VERTEX, 'sphereVerts');
   }
 
-  _initPipelines() {
+  _initLayouts() {
     const d = this.device;
-    const csModule = createShaderModule(d, '', NORMALS_CS_WGSL, 'clothNormalsCS');
-    const module = createShaderModule(d, '', clothRenderWgsl, 'clothRender');
 
     this.bg0Layout = d.createBindGroupLayout({
       label: 'clothRenderBG0',
@@ -237,133 +243,155 @@ export class WebGPUClothRenderer {
       ],
     });
 
-    const csLayout = d.createPipelineLayout({ bindGroupLayouts: [this.bg0Layout] });
-    this.normalsPipeline = d.createComputePipeline({
-      label: 'computeVertexNormals',
-      layout: csLayout,
-      compute: { module: csModule, entryPoint: 'computeVertexNormals' },
-    });
+    this.csLayout = d.createPipelineLayout({ bindGroupLayouts: [this.bg0Layout] });
+    this.shadowLayout = d.createPipelineLayout({ bindGroupLayouts: [this.renderBg0Layout] });
+    this.renderLayout = d.createPipelineLayout({ bindGroupLayouts: [this.renderBg0Layout, this.bg1Layout] });
+  }
 
-    const shadowLayout = d.createPipelineLayout({ bindGroupLayouts: [this.renderBg0Layout] });
-    const renderLayout = d.createPipelineLayout({ bindGroupLayouts: [this.renderBg0Layout, this.bg1Layout] });
+  async initPipelines(onProgress) {
+    if (this.isReady) return;
+    if (this._initPromise) return this._initPromise;
 
-    const blendAlpha = {
-      color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-      alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-    };
+    this._initPromise = (async () => {
+      const d = this.device;
+      const csModule = createShaderModule(d, '', NORMALS_CS_WGSL, 'clothNormalsCS');
+      const module = createShaderModule(d, '', clothRenderWgsl, 'clothRender');
 
-    this.shadowClothPipeline = d.createRenderPipeline({
-      label: 'shadowCloth',
-      layout: shadowLayout,
-      vertex: { module, entryPoint: 'shadowClothVS' },
-      primitive: { topology: 'triangle-list', cullMode: 'none' },
-      depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' },
-    });
+      const blendAlpha = {
+        color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+        alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+      };
+      const sphereVertexLayout = [{
+        arrayStride: 12,
+        attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }],
+      }];
 
-    this.shadowBoxPipeline = d.createRenderPipeline({
-      label: 'shadowBox',
-      layout: shadowLayout,
-      vertex: {
-        module,
-        entryPoint: 'shadowBoxVS',
-        buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] }],
-      },
-      primitive: { topology: 'triangle-list', cullMode: 'back' },
-      depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' },
-    });
+      const computeSpecs = {
+        normalsPipeline: {
+          label: 'computeVertexNormals',
+          layout: this.csLayout,
+          compute: { module: csModule, entryPoint: 'computeVertexNormals' },
+        },
+      };
 
-    this.clothPipeline = d.createRenderPipeline({
-      label: 'clothLit',
-      layout: renderLayout,
-      vertex: { module, entryPoint: 'clothVS' },
-      fragment: { module, entryPoint: 'clothFS', targets: [{ format: this.format }] },
-      primitive: { topology: 'triangle-list', cullMode: 'none' },
-      depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
-      multisample: { count: MSAA_SAMPLES },
-    });
+      const renderSpecs = {
+        shadowClothPipeline: {
+          label: 'shadowCloth',
+          layout: this.shadowLayout,
+          vertex: { module, entryPoint: 'shadowClothVS' },
+          primitive: { topology: 'triangle-list', cullMode: 'none' },
+          depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' },
+        },
+        shadowBoxPipeline: {
+          label: 'shadowBox',
+          layout: this.shadowLayout,
+          vertex: {
+            module,
+            entryPoint: 'shadowBoxVS',
+            buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] }],
+          },
+          primitive: { topology: 'triangle-list', cullMode: 'back' },
+          depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' },
+        },
+        clothPipeline: {
+          label: 'clothLit',
+          layout: this.renderLayout,
+          vertex: { module, entryPoint: 'clothVS' },
+          fragment: { module, entryPoint: 'clothFS', targets: [{ format: this.format }] },
+          primitive: { topology: 'triangle-list', cullMode: 'none' },
+          depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+          multisample: { count: MSAA_SAMPLES },
+        },
+        wirePipeline: {
+          label: 'clothWire',
+          layout: this.renderLayout,
+          vertex: { module, entryPoint: 'wireVS' },
+          fragment: { module, entryPoint: 'wireFS', targets: [{ format: this.format, blend: blendAlpha }] },
+          primitive: { topology: 'line-list' },
+          depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
+          multisample: { count: MSAA_SAMPLES },
+        },
+        floorPipeline: {
+          label: 'clothFloor',
+          layout: this.renderLayout,
+          vertex: {
+            module,
+            entryPoint: 'floorVS',
+            buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] }],
+          },
+          fragment: { module, entryPoint: 'floorFS', targets: [{ format: this.format, blend: blendAlpha }] },
+          primitive: { topology: 'triangle-list', cullMode: 'none' },
+          depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' },
+          multisample: { count: MSAA_SAMPLES },
+        },
+        boxPipeline: {
+          label: 'cubeCollider',
+          layout: this.renderLayout,
+          vertex: {
+            module,
+            entryPoint: 'boxVS',
+            buffers: [{
+              arrayStride: 24,
+              attributes: [
+                { shaderLocation: 0, offset: 0, format: 'float32x3' },
+                { shaderLocation: 1, offset: 12, format: 'float32x3' },
+              ],
+            }],
+          },
+          fragment: { module, entryPoint: 'boxFS', targets: [{ format: this.format }] },
+          primitive: { topology: 'triangle-list', cullMode: 'back' },
+          depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+          multisample: { count: MSAA_SAMPLES },
+        },
+        boxEdgePipeline: {
+          label: 'cubeColliderEdges',
+          layout: this.renderLayout,
+          vertex: {
+            module,
+            entryPoint: 'boxEdgeVS',
+            buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] }],
+          },
+          fragment: { module, entryPoint: 'boxEdgeFS', targets: [{ format: this.format, blend: blendAlpha }] },
+          primitive: { topology: 'line-list' },
+          depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
+          multisample: { count: MSAA_SAMPLES },
+        },
+        pinPipeline: {
+          label: 'pinSpheres',
+          layout: this.renderLayout,
+          vertex: { module, entryPoint: 'pinSphereVS', buffers: sphereVertexLayout },
+          fragment: { module, entryPoint: 'pinSphereFS', targets: [{ format: this.format }] },
+          primitive: { topology: 'triangle-list', cullMode: 'back' },
+          depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+          multisample: { count: MSAA_SAMPLES },
+        },
+        targetPipeline: {
+          label: 'targetSpheres',
+          layout: this.renderLayout,
+          vertex: { module, entryPoint: 'targetSphereVS', buffers: sphereVertexLayout },
+          fragment: { module, entryPoint: 'targetSphereFS', targets: [{ format: this.format }] },
+          primitive: { topology: 'triangle-list', cullMode: 'back' },
+          depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+          multisample: { count: MSAA_SAMPLES },
+        },
+      };
 
-    this.wirePipeline = d.createRenderPipeline({
-      label: 'clothWire',
-      layout: renderLayout,
-      vertex: { module, entryPoint: 'wireVS' },
-      fragment: { module, entryPoint: 'wireFS', targets: [{ format: this.format, blend: blendAlpha }] },
-      primitive: { topology: 'line-list' },
-      depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
-      multisample: { count: MSAA_SAMPLES },
-    });
+      const total = Object.keys(computeSpecs).length + Object.keys(renderSpecs).length;
+      let done = 0;
+      const tick = () => {
+        done += 1;
+        if (onProgress) onProgress(done, total);
+      };
 
-    this.floorPipeline = d.createRenderPipeline({
-      label: 'clothFloor',
-      layout: renderLayout,
-      vertex: {
-        module,
-        entryPoint: 'floorVS',
-        buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] }],
-      },
-      fragment: { module, entryPoint: 'floorFS', targets: [{ format: this.format, blend: blendAlpha }] },
-      primitive: { topology: 'triangle-list', cullMode: 'none' },
-      depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' },
-      multisample: { count: MSAA_SAMPLES },
-    });
+      const [compiledCompute, compiledRender] = await Promise.all([
+        createComputePipelinesAsync(d, computeSpecs, tick),
+        createRenderPipelinesAsync(d, renderSpecs, tick),
+      ]);
+      Object.assign(this, compiledCompute, compiledRender);
+      this.isReady = true;
+    })();
 
-    this.boxPipeline = d.createRenderPipeline({
-      label: 'cubeCollider',
-      layout: renderLayout,
-      vertex: {
-        module,
-        entryPoint: 'boxVS',
-        buffers: [{
-          arrayStride: 24,
-          attributes: [
-            { shaderLocation: 0, offset: 0, format: 'float32x3' },
-            { shaderLocation: 1, offset: 12, format: 'float32x3' },
-          ],
-        }],
-      },
-      fragment: { module, entryPoint: 'boxFS', targets: [{ format: this.format }] },
-      primitive: { topology: 'triangle-list', cullMode: 'back' },
-      depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
-      multisample: { count: MSAA_SAMPLES },
-    });
-
-    this.boxEdgePipeline = d.createRenderPipeline({
-      label: 'cubeColliderEdges',
-      layout: renderLayout,
-      vertex: {
-        module,
-        entryPoint: 'boxEdgeVS',
-        buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] }],
-      },
-      fragment: { module, entryPoint: 'boxEdgeFS', targets: [{ format: this.format, blend: blendAlpha }] },
-      primitive: { topology: 'line-list' },
-      depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
-      multisample: { count: MSAA_SAMPLES },
-    });
-
-    const sphereVertexLayout = [{
-      arrayStride: 12,
-      attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }],
-    }];
-
-    this.pinPipeline = d.createRenderPipeline({
-      label: 'pinSpheres',
-      layout: renderLayout,
-      vertex: { module, entryPoint: 'pinSphereVS', buffers: sphereVertexLayout },
-      fragment: { module, entryPoint: 'pinSphereFS', targets: [{ format: this.format }] },
-      primitive: { topology: 'triangle-list', cullMode: 'back' },
-      depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
-      multisample: { count: MSAA_SAMPLES },
-    });
-
-    this.targetPipeline = d.createRenderPipeline({
-      label: 'targetSpheres',
-      layout: renderLayout,
-      vertex: { module, entryPoint: 'targetSphereVS', buffers: sphereVertexLayout },
-      fragment: { module, entryPoint: 'targetSphereFS', targets: [{ format: this.format }] },
-      primitive: { topology: 'triangle-list', cullMode: 'back' },
-      depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
-      multisample: { count: MSAA_SAMPLES },
-    });
+    return this._initPromise;
   }
 
   resize(cssWidth, cssHeight, dpr = 1) {
@@ -399,6 +427,7 @@ export class WebGPUClothRenderer {
   }
 
   render(camera, solver) {
+    if (!this.isReady) return;
     const viewData = solver?.getRenderResources(this.displayOpts.useProlonged);
     if (!viewData) return;
 

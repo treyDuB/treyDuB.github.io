@@ -34,6 +34,9 @@ void copyRuntimeParams(const ClothState& src, ClothState& dst) {
     dst.initialVelocity = src.initialVelocity;
     dst.initVelocities.assign(dst.numVertices, src.initialVelocity);
     dst.targetAngleDeg = src.targetAngleDeg;
+    dst.twistRate = src.twistRate;
+    dst.twistMaxAngle = src.twistMaxAngle;
+    dst.twistCenterY = src.twistCenterY;
 }
 
 } // namespace
@@ -154,6 +157,7 @@ void ProgressiveHierarchy::resetKinematics() {
         lvl.state.tildeX = lvl.state.restPositions;
         lvl.state.elapsedTime = 0.0;
         lvl.state.kDBC = 1e6;
+        updateSceneDBCs(lvl.state, 0.0);
         lvl.state.dbcSatisfied.assign(lvl.state.dbcs.size(), 1);
         lvl.state.frictionContacts.clear();
         lvl.trajectory.clear();

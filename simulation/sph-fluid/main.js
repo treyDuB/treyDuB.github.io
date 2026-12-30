@@ -111,6 +111,7 @@ async function init() {
   let webgpuCanvas = null;
 
   if (!forceWasm) {
+    if (backendBadge) backendBadge.textContent = 'Requesting GPU...';
     webgpuCanvas = document.createElement('canvas');
     webgpuCanvas.style.display = 'block';
     webgpuCanvas.style.width = '100%';
@@ -142,8 +143,7 @@ async function init() {
   });
 
   if (webgpuCtx) {
-    if (backendBadge) backendBadge.textContent = 'WebGPU';
-    await startWebGPUMode(webgpuCtx, webgpuCanvas, camera, params, ENGINE_OPTIONS, RENDER_MODES, getPlainSolverParams);
+    await startWebGPUMode(webgpuCtx, webgpuCanvas, camera, params, ENGINE_OPTIONS, RENDER_MODES, getPlainSolverParams, backendBadge);
   } else {
     if (backendBadge) backendBadge.textContent = 'WASM · WebGL2';
     await startWasmFallbackMode(camera, params, ENGINE_OPTIONS, RENDER_MODES, getPlainSolverParams);
@@ -374,7 +374,7 @@ function createHudUpdater() {
   };
 }
 
-async function startWebGPUMode(gpuCtx, canvas, camera, params, ENGINE_OPTIONS, RENDER_MODES, getPlainSolverParams) {
+async function startWebGPUMode(gpuCtx, canvas, camera, params, ENGINE_OPTIONS, RENDER_MODES, getPlainSolverParams, backendBadge) {
   document.body.appendChild(canvas);
 
   const setCanvasSize = () => {
@@ -386,11 +386,40 @@ async function startWebGPUMode(gpuCtx, canvas, camera, params, ENGINE_OPTIONS, R
   const initDpr = setCanvasSize();
 
   const solver = new WebGPUSimSolver(gpuCtx, { presetKey: params.particlePreset });
-  solver.setEngine(params.engine);
+  await solver.setEngine(params.engine);
   solver.setParams(getPlainSolverParams());
 
-  const gpuRenderer = new WebGPUFluidRenderer(gpuCtx, { x: 1.0, y: 1.0, z: 0.5 });
+  const gpuRenderer = new WebGPUFluidRenderer(
+    gpuCtx,
+    { x: 1.0, y: 1.0, z: 0.5 },
+    { particleCount: solver.getParticleCount() }
+  );
   gpuRenderer.resize(window.innerWidth, window.innerHeight, initDpr);
+
+  let solverDone = 0;
+  let solverTotal = 28;
+  let renderDone = 0;
+  let renderTotal = 11;
+  const updateCompileBadge = () => {
+    if (backendBadge) {
+      backendBadge.textContent = `Compiling shaders (${solverDone + renderDone}/${solverTotal + renderTotal})...`;
+    }
+  };
+  updateCompileBadge();
+
+  await Promise.all([
+    solver.init((d, t) => {
+      solverDone = d;
+      solverTotal = t;
+      updateCompileBadge();
+    }),
+    gpuRenderer.init(params.renderMode, (d, t) => {
+      renderDone = d;
+      renderTotal = t;
+      updateCompileBadge();
+    }),
+  ]);
+  if (backendBadge) backendBadge.textContent = 'WebGPU';
 
   // Expose for headless verification / debugging
   window.__sphDebug = { backend: 'webgpu', solver, renderer: gpuRenderer, gpuCtx };
@@ -403,19 +432,26 @@ async function startWebGPUMode(gpuCtx, canvas, camera, params, ENGINE_OPTIONS, R
     availableEngines: [ENGINE_OPTIONS.ADAPTIVE_MLS, ENGINE_OPTIONS.FIXED_MLS, ENGINE_OPTIONS.IMPLICIT_SPH],
     renderModes: [RENDER_MODES.PARTICLES, RENDER_MODES.VOLUMETRIC],
     allowParticlePresets: true,
-    onEngineChange: (nextEngine) => {
-      solver.setEngine(nextEngine);
+    onEngineChange: async (nextEngine) => {
+      await solver.setEngine(nextEngine);
       solver.setParams(getPlainSolverParams());
     },
     onParticlePresetChange: (presetKey) => {
       solver.setParticlePreset(presetKey);
       solver.setParams(getPlainSolverParams());
     },
-    onRenderModeChange: () => {},
+    onRenderModeChange: async () => {
+      await gpuRenderer.ensureModePipelines(params.renderMode, params.waveWall);
+    },
     onBackdropChange: () => {},
     onVolQualityChange: () => {},
     onSplatScaleChange: () => solver.setParams(getPlainSolverParams()),
-    onSyncSolverParams: () => solver.setParams(getPlainSolverParams()),
+    onSyncSolverParams: () => {
+      solver.setParams(getPlainSolverParams());
+      if (params.waveWall) {
+        gpuRenderer.ensurePistonPipeline();
+      }
+    },
     onPauseChange: () => {},
     onReset: () => solver.resetDamBreak(),
     onMouseForce: (args) => solver.applyMouseForce(...args),
